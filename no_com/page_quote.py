@@ -11,14 +11,14 @@ import traceback
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QDate, QEvent, QPoint, QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QDate, QEvent, QPoint, QStringListModel, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox,
     QProgressDialog, QPushButton, QSizePolicy, QSpinBox, QSplitter, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QTabWidget,
     QTableWidget, QTableWidgetItem, QTextEdit,
@@ -38,8 +38,8 @@ from core import (
 )
 from widgets import (
     DraggableItemsTable, DroppableQuoteTable, FoldableWindow, InfoPopup,
-    bold_label, centered_checkbox,
-    get_checkbox_from_cell, info_label, labeled_frame, tint_button,
+    bold_label, centered_checkbox, done_with_folder, folder_target,
+    get_checkbox_from_cell, info_label, labeled_frame, open_in_explorer, tint_button,
 )
 from page_common import _friendly_error_msg, _make_plain_table, _ScrollableErrorDialog
 
@@ -574,6 +574,8 @@ class _QuoteListWindow(FoldableWindow):
 
         self.list_widget = QListWidget()
         self.list_widget.itemDoubleClicked.connect(self._open_item)
+        self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self._show_item_menu)
         v.addWidget(self.list_widget, 1)
 
     def add_item(self, path: str) -> None:
@@ -640,6 +642,25 @@ class _QuoteListWindow(FoldableWindow):
         if path:
             try: os.startfile(path)
             except Exception as e: QMessageBox.critical(self, "오류", str(e))
+
+    def _show_item_menu(self, pos) -> None:
+        """오른쪽 클릭: 파일 열기 / 폴더 열기 (폴더는 그 파일이 선택된 채로 열린다)."""
+        item = self.list_widget.itemAt(pos)
+        if item is None:
+            return
+        menu = self._item_menu(item)
+        menu.exec(self.list_widget.viewport().mapToGlobal(pos))
+
+    def _item_menu(self, item: QListWidgetItem) -> QMenu:
+        path = item.data(Qt.UserRole)
+        menu = QMenu(self.list_widget)
+        menu.addAction("파일 열기", lambda: self._open_item(item))
+        menu.addAction("폴더 열기", lambda: self._open_folder(path))
+        return menu
+
+    def _open_folder(self, path: str) -> None:
+        if not open_in_explorer(path):
+            QMessageBox.critical(self, "오류", f"폴더를 열 수 없습니다.\n{path}")
 
     def show_and_raise(self) -> None:
         self.open()          # 접혀 있거나 최소화돼 있어도 원래 크기로 나온다
@@ -909,6 +930,15 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.cb_process = QComboBox(); self.cb_process.addItems(PROCESS_CHOICES)
         self.cb_vendor  = QComboBox(); self.cb_vendor.addItems(VENDOR_CHOICES)
         self.ed_code = QLineEdit(); self.ed_code.setPlaceholderText("5D")
+        # 자동완성: 지금 고른 공정·설비사로 코드매핑에 등록된 5D 중, 친 글자가 들어 있는 것.
+        # 등록된 값 그대로 고르게 해서 "코드매핑 없음"(오타·대소문자 차이)을 줄인다.
+        self._5d_model = QStringListModel(self)
+        comp = QCompleter(self._5d_model, self.ed_code)
+        comp.setCaseSensitivity(Qt.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchContains)
+        comp.setCompletionMode(QCompleter.PopupCompletion)
+        comp.setMaxVisibleItems(12)
+        self.ed_code.setCompleter(comp)
         self.btn_apply_map = QPushButton("코드매핑 적용"); self.btn_apply_map.setEnabled(False)
         self.btn_apply_map.setToolTip("이 공정·설비사·5D 에 등록된 RACK 품목을 견적작성 대상에 담습니다.")
         tint_button(self.btn_apply_map, "#FFE0B2")  # 연주황
@@ -923,6 +953,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         row.addWidget(self.btn_apply_map); row.addWidget(self.btn_gen_5d_obj)
         self.cb_process.currentTextChanged.connect(self._on_step3_changed)
         self.cb_vendor.currentTextChanged.connect(self._on_step3_changed)
+        self.cb_process.currentTextChanged.connect(self._refresh_5d_completer)
+        self.cb_vendor.currentTextChanged.connect(self._refresh_5d_completer)
         self.ed_code.textChanged.connect(self._on_step3_changed)
         self.btn_apply_map.clicked.connect(self._apply_code_map)
         self.btn_gen_5d_obj.clicked.connect(self._gen_5d_object)
@@ -1390,6 +1422,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._apply_filter()
         self.btn_step2.setEnabled(True)
         self._step3_frame.setEnabled(True)
+        self._refresh_5d_completer()
         app_settings.set_pc_str(app_settings.Key.TEMPLATE_PATH, path)
         self._log(f"통합양식 LOAD 완료: {os.path.basename(path)}  (품목 {len(rows)}건, 코드매핑 키 {len(cmap)}개)")
         if not silent:
@@ -1560,6 +1593,14 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.btn_apply_map.setEnabled(ready and bool(self.state.code_map))
         self._schedule_review()
 
+    def _refresh_5d_completer(self) -> None:
+        """5D 자동완성 후보 = 지금 고른 공정·설비사로 코드매핑에 등록된 5D."""
+        proc = s(self.cb_process.currentText())
+        vendor = s(self.cb_vendor.currentText())
+        codes = sorted({k[2] for k in (self.state.code_map or {})
+                        if k[0] == proc and k[1] == vendor}, key=str.lower)
+        self._5d_model.setStringList(codes)
+
     def _apply_code_map(self) -> None:
         key = (self.state.process, self.state.vendor, self.state.code_5d)
         entries = self.state.code_map.get(key)
@@ -1632,6 +1673,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
 
         key = (process, vendor, code5d)
         self.state.code_map.setdefault(key, []).extend(added)
+        self._refresh_5d_completer()
         # STEP3의 5D 입력칸을 방금 만든 값으로 맞춰, "코드매핑 적용" 버튼으로
         # 바로 이어서 쓸 수 있게 한다 (_on_step3_changed 가 활성화 여부도 갱신).
         self.ed_code.setText(code5d)
@@ -2074,19 +2116,21 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                 failures.append((s(rd.get("Z")) or f"{i + 1}번째 행", err))
         ok = len(result) - len(failures)
         self._log(f"견적서 생성 완료: {ok}/{len(result)}건")
+        target = folder_target([path for _rd, path, _err in result if path])
 
         if failures:
             # 실패를 '완료'로 알리면 사용자가 누락을 알아챌 방법이 없다.
             detail = "\n".join(f"  • {name}: {err}" for name, err in failures[:15])
             if len(failures) > 15:
                 detail += f"\n  … 외 {len(failures) - 15}건"
-            QMessageBox.warning(
+            done_with_folder(
                 self, "일부 실패",
                 f"견적서 {ok}/{len(result)}건 생성 완료\n"
                 f"{len(failures)}건 실패:\n\n{detail}",
+                target, warning=True,
             )
         else:
-            QMessageBox.information(self, "완료", f"견적서 {ok}건 생성 완료")
+            done_with_folder(self, "완료", f"견적서 {ok}건 생성 완료", target)
         self._open_quote_list_window()
 
     def _generate_cover(self) -> None:
@@ -2141,13 +2185,14 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             detail = "\n".join(f"  • {name}: {why}" for name, why in failed[:15])
             if len(failed) > 15:
                 detail += f"\n  … 외 {len(failed) - 15}건"
-            QMessageBox.warning(
+            done_with_folder(
                 self, "일부 누락",
                 f"갑지 생성 완료\n{os.path.basename(out)}\n\n"
                 f"다음 {len(failed)}건은 읽지 못해 갑지에서 제외되었습니다:\n\n{detail}",
+                out, warning=True,
             )
         else:
-            QMessageBox.information(self, "완료", f"갑지 생성 완료\n{os.path.basename(out)}")
+            done_with_folder(self, "완료", f"갑지 생성 완료\n{os.path.basename(out)}", out)
 
     def _ask_about_duplicates(self, qtype: str, items, rds: list, indices: list):
         """이미 같은 견적서가 있는 의뢰를 골라 묻는다. 반환: (만들 의뢰들, 그 의뢰들의 행 번호).
@@ -2235,12 +2280,13 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             detail = "\n".join(f"  • {name}: {why}" for name, why in failed[:15])
             if len(failed) > 15:
                 detail += f"\n  … 외 {len(failed) - 15}건"
-            QMessageBox.warning(
+            done_with_folder(
                 parent, "일부 누락",
                 f"중국 갑지 생성 완료\n{os.path.basename(out)}\n\n"
-                f"다음 {len(failed)}건은 읽지 못해 갑지에서 제외되었습니다:\n\n{detail}")
+                f"다음 {len(failed)}건은 읽지 못해 갑지에서 제외되었습니다:\n\n{detail}",
+                out, warning=True)
         else:
-            QMessageBox.information(parent, "완료", f"중국 갑지 생성 완료\n{os.path.basename(out)}")
+            done_with_folder(parent, "완료", f"중국 갑지 생성 완료\n{os.path.basename(out)}", out)
 
     def _export_submit_excel(self) -> None:
         """갑지DATA 시트만 추출해 제출용 엑셀 파일로 저장."""
@@ -2264,7 +2310,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             return
         self._add_done_submit(out)
         self._log(f"제출용 엑셀 생성 완료: {out}")
-        QMessageBox.information(self, "완료", f"제출용 엑셀 생성 완료\n{os.path.basename(out)}")
+        done_with_folder(self, "완료", f"제출용 엑셀 생성 완료\n{os.path.basename(out)}", out)
 
     def _pick_rd_index(self) -> int:
         """클릭(선택)된 행 → 체크된 첫 번째 행 → 0 순으로 의뢰행 인덱스 반환."""

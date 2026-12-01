@@ -169,6 +169,7 @@ def test_page_button_generates_from_selected_files(env, monkeypatch):
     monkeypatch.setattr(QMessageBox, "warning", lambda *x, **k: shown.append(x[2]) or QMessageBox.Ok)
     monkeypatch.setattr(QMessageBox, "critical", lambda *x, **k: shown.append(x[2]) or QMessageBox.Ok)
     import page_quote
+    monkeypatch.setattr(page_quote, "done_with_folder", lambda _p, _t, text, *a, **k: shown.append(text))
     page = page_quote.QuoteBuilderPage()
 
     page._generate_cn_cover()                                    # 통합양식을 아직 안 불러왔다

@@ -32,7 +32,7 @@ import review_rules
 
 from quote_panels import AmountPanel, CheckPanel, DiagramPanel, StepBar
 from core import (
-    QuoteState,
+    COMM_MODULES, QuoteState, comm_module_text,
     exe_dir, fmt_krw, fmt_qty,
     normalize_token, parse_invest_info, s, to_float, unique_path,
 )
@@ -1216,6 +1216,14 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.lbl_exh_size_disp = info_label(""); self.lbl_exh_size_disp.setAlignment(Qt.AlignCenter)
         row.addLayout(_col(self.btn_exh_size, self.lbl_exh_size_disp), 1)
 
+        # ── 통신모듈 (국내 입고검수확인서!D35) ───
+        self.btn_comm_module = QPushButton("통신모듈"); self.btn_comm_module.setMinimumHeight(30)
+        self.btn_comm_module.setToolTip("국내 견적서의 입고검수확인서에 적습니다. 고르지 않으면 지금처럼 자동으로 채워집니다.")
+        self.btn_comm_module.clicked.connect(self._change_comm_module)
+        tint_button(self.btn_comm_module, "#F0F4C3")   # 연라임
+        self.lbl_comm_module_disp = info_label(""); self.lbl_comm_module_disp.setAlignment(Qt.AlignCenter)
+        row.addLayout(_col(self.btn_comm_module, self.lbl_comm_module_disp), 1)
+
         frame.layout().addLayout(row)
         self._refresh_options_display()
         return frame
@@ -1250,6 +1258,38 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             self._log(f"Exh Size: {n}")
             self._refresh_options_display()
 
+    def _change_comm_module(self) -> None:
+        """통신모듈: D/A · LEP · IMS 중 여러 개를 체크로 고른다. 아무것도 안 고르면 미기입."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("통신모듈")
+        dlg.setFixedWidth(280)
+        v = QVBoxLayout(dlg); v.setSpacing(8)
+        v.addWidget(QLabel("입고검수확인서에 적을 통신모듈을 고르세요.\n(국내 견적서만 · 안 고르면 지금처럼 자동)"))
+        checks = {}
+        for name in COMM_MODULES:
+            chk = QCheckBox(name)
+            chk.setChecked(name in self.state.comm_modules)
+            v.addWidget(chk)
+            checks[name] = chk
+        preview = QLabel(); preview.setStyleSheet("color: #555; font-size: 11px;")
+
+        def _update():
+            text = comm_module_text([n for n, c in checks.items() if c.isChecked()])
+            preview.setText(f"적힐 값: {text}" if text else "적힐 값: (자동)")
+        for c in checks.values():
+            c.toggled.connect(_update)
+        _update()
+        v.addWidget(preview)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+        self._comm_dialog = dlg                     # 테스트에서 고르기 위해 잡아 둔다
+        if dlg.exec() == QDialog.Accepted:
+            self.state.comm_modules = [n for n in COMM_MODULES if checks[n].isChecked()]
+            self._log(f"통신모듈: {comm_module_text(self.state.comm_modules) or '자동'}")
+            self._refresh_options_display()
+
     def _refresh_options_display(self) -> None:
         """옵션 패널 2번째 줄(현재 상태 표기)을 state 값에 맞춰 갱신한다."""
         self.lbl_warranty_disp.setText(f"{self.state.warranty_years} Year after delivery")
@@ -1257,6 +1297,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.lbl_equip_qty_disp.setText(str(self.state.equip_qty) if self.state.equip_qty else "-")
         self.lbl_actual_line_disp.setText(self.state.actual_line or "-")
         self.lbl_exh_size_disp.setText(str(self.state.exh_size) if self.state.exh_size else "-")
+        self.lbl_comm_module_disp.setText(comm_module_text(self.state.comm_modules) or "-")
 
         applied = bool(self.state.pump_credit or self.state.rack_credit)
         if applied:
@@ -2143,11 +2184,14 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         if not paths: return
         folder = os.path.commonpath(paths)
         if os.path.isfile(folder): folder = os.path.dirname(folder)
-        self._log(f"갑지 생성 시작 ({len(paths)}건) …")
+        warranty = self._cover_warranty(paths)
+        if warranty is None:
+            return
+        self._log(f"갑지 생성 시작 ({len(paths)}건, 보증기간 {warranty}년) …")
         self._set_gen_buttons(False)
         self._gen_cv_thread = _GenCoverThread(
             self.state.template_path, folder, paths, self.state.investor_name,
-            self.state.warranty_years, self)
+            warranty, self)
         self._gen_cv_thread.progress.connect(self._log)
         self._gen_cv_thread.done.connect(self._on_gen_cover_done)
 
@@ -2193,6 +2237,27 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             )
         else:
             done_with_folder(self, "완료", f"갑지 생성 완료\n{os.path.basename(out)}", out)
+
+    def _cover_warranty(self, paths: List[str]) -> Optional[int]:
+        """갑지에 적을 보증기간. 견적서를 만들 때 적어 둔 값을 따른다.
+        기록이 없으면(예전 견적서) 지금 옵션 값, 견적서마다 다르면 묻는다. 취소하면 None."""
+        import excel_io
+        found = excel_io.source_warranties(paths)
+        if not found:
+            return self.state.warranty_years
+        if len(found) == 1:
+            return next(iter(found))
+        years = sorted(found)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("보증기간 확인")
+        box.setText("고른 견적서들의 보증기간이 서로 다릅니다.\n\n"
+                    + "\n".join(f"  • {y} Year after delivery: {found[y]}건" for y in years)
+                    + "\n\n갑지에 몇 년으로 적을까요?")
+        buttons = {box.addButton(f"{y}년", QMessageBox.AcceptRole): y for y in years}
+        box.addButton("취소", QMessageBox.RejectRole)
+        box.exec()
+        return buttons.get(box.clickedButton())
 
     def _ask_about_duplicates(self, qtype: str, items, rds: list, indices: list):
         """이미 같은 견적서가 있는 의뢰를 골라 묻는다. 반환: (만들 의뢰들, 그 의뢰들의 행 번호).

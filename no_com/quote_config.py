@@ -100,6 +100,10 @@ _SPEC: List[Tuple[str, Any, str, str]] = [
     ("dom.cell_equip_qty",   "A43", "cell", "사양서: 설비수량 칸"),
     ("dom.cell_actual_line", "B6",  "cell", "현업 사인용 사양서: 실반입라인 칸"),
     ("dom.cell_exh_size",    "D27", "cell", "입고검수확인서: Exh Size 칸"),
+    ("dom.cell_warranty",    "G8",  "cell", "사양서: 보증기간 문구 칸"),
+    ("dom.warranty_text", "{보증} Year after delivery", "name", "사양서 보증기간 문구"),
+    ("dom.cell_comm_module", "D35", "cell",
+     "입고검수확인서: 통신모듈 칸 (옵션에서 고르면 칸의 자동 수식 대신 고른 값을 적는다)"),
     ("dom.cell_dry",         "D17", "cell", "입고검수확인서: DRY/BOOSTER 칸"),
     ("dom.cell_cap",         "D18", "cell", "입고검수확인서: 용량 칸"),
     ("dom.cell_motor",       "D19", "cell", "입고검수확인서: MOTOR TYPE 칸"),
@@ -218,6 +222,7 @@ _SPEC: List[Tuple[str, Any, str, str]] = [
 # 이름 규칙·문구에 쓸 수 있는 자리표시
 _PLACEHOLDERS = {
     "dom.investor_text":   ("투자자",),
+    "dom.warranty_text":   ("보증",),
     "cover.investor_text": ("투자자",),
     "cover.warranty_text": ("보증",),
     "cn.to_text": ("받는사람",), "cn.quote_no_text": ("견적번호",),

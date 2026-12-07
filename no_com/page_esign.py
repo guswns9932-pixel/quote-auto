@@ -129,7 +129,12 @@ class _ExcelWorkerThread(QThread):
                 def _sheet_cb(done, sheet_total, sheet_name, _i=i, _fname=fname):
                     self.sheet_progress.emit(_i, total, _fname, done, sheet_total, sheet_name)
 
-                kw = dict(progress_cb=_sheet_cb, should_cancel=lambda: self._cancel)
+                def _wait_cb(sec, _i=i, _fname=fname):
+                    # 보안 프로그램이 "파일을 너무 빨리 만든다"고 막지 않도록 잠깐 쉬는 중
+                    self.sheet_progress.emit(_i, total, _fname, 0, 0,
+                                             f"보안 검사 대비 잠시 대기 ({int(sec) + 1}초)")
+
+                kw = dict(progress_cb=_sheet_cb, should_cancel=lambda: self._cancel, wait_cb=_wait_cb)
                 if xl_app is not None:
                     files.append(engine.load_workbook_pdf(xl_app, xlsx, targets, **kw))
                     continue
@@ -531,8 +536,8 @@ class ESignPage(QWidget):
                            sheet_done: int, sheet_total: int, sheet_name: str) -> None:
         if self._load_progress is None:
             return
-        self._load_progress.setLabelText(
-            f"변환 중 ({file_idx + 1}/{file_total}): {fname} — 시트 {sheet_done}/{sheet_total}: {sheet_name}")
+        sheet = f"시트 {sheet_done}/{sheet_total}: {sheet_name}" if sheet_total else sheet_name
+        self._load_progress.setLabelText(f"변환 중 ({file_idx + 1}/{file_total}): {fname} — {sheet}")
 
     def _on_com_init_timeout(self) -> None:
         """Excel COM 이 30초 내에 응답하지 않으면 워커를 강제 종료한다.

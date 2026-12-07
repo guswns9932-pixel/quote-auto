@@ -152,8 +152,8 @@ def test_list_right_click_opens_file_or_folder(page, tmp_path, monkeypatch):
         win._session_entries = [("A1", "A1", str(f))]; win._apply_filter()
     item = win.list_widget.item(0)
     menu = win._item_menu(item)
-    acts = {a.text(): a for a in menu.actions()}
-    assert set(acts) == {"파일 열기", "폴더 열기"}
+    acts = {a.text(): a for a in menu.actions() if not a.isSeparator()}
+    assert set(acts) == {"파일 열기", "폴더 열기", "목록에서 빼기", "삭제\tDel"}
     acts["폴더 열기"].trigger()
     assert opened == [str(f)]
     win.close(); win.deleteLater()

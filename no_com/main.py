@@ -246,6 +246,12 @@ WHATS_NEW = [
         "title": "통신모듈 옵션 추가",
         "desc": "옵션에서 통신모듈(D/A·LEP·IMS)을 골라 입고검수확인서에 넣을 수 있습니다.",
     },
+    {
+        "id": "2026-12-07-quote-list-delete",
+        "app": "quote",
+        "title": "견적서 LIST에서 삭제",
+        "desc": "견적서 LIST에서 우클릭이나 Delete 키로 파일을 바로 지울 수 있습니다.",
+    },
 ]
 
 

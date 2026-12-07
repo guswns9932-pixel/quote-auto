@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import traceback
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -542,8 +543,36 @@ class Step5Manager:
 # 견적서 LIST 독립 창
 # ══════════════════════════════════════════════
 
+def _delete_like_explorer(paths: List[str], parent: Optional[QWidget] = None) -> List[str]:
+    """탐색기에서 파일을 고르고 Delete 를 누른 것과 똑같이 지운다(Windows 셸에 맡긴다).
+    휴지통이 있는 곳이면 휴지통으로, 휴지통이 없는 곳(클라우드·네트워크 폴더 등)이면
+    탐색기처럼 '영구 삭제할까요?' 를 묻는다. 엑셀에서 열려 있으면 셸이 '사용 중' 을 알린다.
+    반환: 실제로 사라진 파일들."""
+    paths = [os.path.normpath(p) for p in paths if p and os.path.exists(p)]
+    if not paths:
+        return []
+    if sys.platform == "win32":
+        from win32com.shell import shell, shellcon
+        hwnd = int(parent.window().winId()) if parent is not None else 0
+        flags = (shellcon.FOF_ALLOWUNDO | shellcon.FOF_NOCONFIRMATION
+                 | getattr(shellcon, "FOF_WANTNUKEWARNING", 0x4000))
+        shell.SHFileOperation((hwnd, shellcon.FO_DELETE, "\0".join(paths), None, flags, None, None))
+    else:                                   # 개발 환경(Windows 아님)
+        from PySide6.QtCore import QFile
+        for p in paths:
+            if not QFile.moveToTrash(p):
+                os.remove(p)
+    return [p for p in paths if not os.path.exists(p)]
+
+
+_LIST_HINT = "더블클릭: 열기 · 우클릭: 폴더 열기 / 목록에서 빼기 / 삭제 · Delete: 삭제"
+
+
 class _QuoteListWindow(FoldableWindow):
     """견적서 LIST를 보여주는 독립(플로팅) 창. 최소화하면 본 창 왼쪽 아래로 접힌다."""
+
+    # 목록에서 빠진 파일들, 디스크에서도 지웠는지 — 본 화면이 자기 목록·완료 표시를 맞춘다
+    removed = Signal(list, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent, "견적서 LIST")
@@ -573,10 +602,19 @@ class _QuoteListWindow(FoldableWindow):
         v.addLayout(filter_row)
 
         self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QAbstractItemView.ExtendedSelection)   # Ctrl/Shift 로 여러 개
         self.list_widget.itemDoubleClicked.connect(self._open_item)
         self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self._show_item_menu)
         v.addWidget(self.list_widget, 1)
+        sc = QShortcut(QKeySequence.Delete, self.list_widget)
+        sc.setContext(Qt.WidgetShortcut)        # 이 목록에 초점이 있을 때만 (본 화면의 Delete 와 따로)
+        sc.activated.connect(self._delete_selected)
+
+        hint = QLabel(_LIST_HINT)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #888; font-size: 10px;")
+        v.addWidget(hint)
 
     def add_item(self, path: str) -> None:
         entry = QuoteBuilderPage._parse_quote_entry(path)
@@ -630,7 +668,7 @@ class _QuoteListWindow(FoldableWindow):
                 display = label
             item = QListWidgetItem(display)
             item.setData(Qt.UserRole, full)
-            item.setToolTip(full)
+            item.setToolTip(f"{full}\n\n{_LIST_HINT}")
             if tool == "":
                 item.setBackground(QBrush(QColor(255, 153, 153)))   # 갑지: 연빨강
             elif tool == "__submit__":
@@ -644,19 +682,55 @@ class _QuoteListWindow(FoldableWindow):
             except Exception as e: QMessageBox.critical(self, "오류", str(e))
 
     def _show_item_menu(self, pos) -> None:
-        """오른쪽 클릭: 파일 열기 / 폴더 열기 (폴더는 그 파일이 선택된 채로 열린다)."""
+        """오른쪽 클릭: 파일 열기 / 폴더 열기 / 목록에서 빼기 / 삭제."""
         item = self.list_widget.itemAt(pos)
         if item is None:
             return
+        if not item.isSelected():               # 고르지 않은 항목을 눌렀으면 그 항목만
+            self.list_widget.clearSelection()
+            item.setSelected(True)
         menu = self._item_menu(item)
         menu.exec(self.list_widget.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _selected_paths(self) -> List[str]:
+        return [it.data(Qt.UserRole) for it in self.list_widget.selectedItems() if it.data(Qt.UserRole)]
 
     def _item_menu(self, item: QListWidgetItem) -> QMenu:
-        path = item.data(Qt.UserRole)
+        paths = self._selected_paths() or [item.data(Qt.UserRole)]
+        n = len(paths)
         menu = QMenu(self.list_widget)
-        menu.addAction("파일 열기", lambda: self._open_item(item))
-        menu.addAction("폴더 열기", lambda: self._open_folder(path))
+        a_open = menu.addAction("파일 열기", lambda: self._open_item(item))
+        a_open.setEnabled(n == 1)
+        menu.addAction("폴더 열기", lambda: self._open_folder(folder_target(paths)))
+        menu.addSeparator()
+        menu.addAction("목록에서 빼기" + (f" ({n}개)" if n > 1 else ""), lambda: self._remove(paths, False))
+        menu.addAction("삭제" + (f" ({n}개)" if n > 1 else "") + "\tDel", lambda: self._delete(paths))
         return menu
+
+    def _delete_selected(self) -> None:
+        self._delete(self._selected_paths())
+
+    def _delete(self, paths: List[str]) -> None:
+        """탐색기에서 Delete 를 누른 것처럼 지우고, 지워진 것은 목록에서도 뺀다."""
+        if not paths:
+            return
+        try:
+            gone = _delete_like_explorer(paths, self)
+        except Exception as e:
+            logger.warning("견적서 LIST 삭제 실패", exc_info=True)
+            QMessageBox.critical(self, "삭제 실패", f"파일을 지우지 못했습니다.\n{e}")
+            return
+        missing = [p for p in paths if not os.path.exists(p) and os.path.normpath(p) not in gone]
+        self._remove([p for p in paths if os.path.normpath(p) in gone] + missing, True)
+
+    def _remove(self, paths: List[str], deleted: bool) -> None:
+        if not paths:
+            return
+        drop = {os.path.normpath(p) for p in paths}
+        self._session_entries = [e for e in self._session_entries if os.path.normpath(e[2]) not in drop]
+        self._apply_filter()
+        self.removed.emit(list(paths), deleted)
 
     def _open_folder(self, path: str) -> None:
         if not open_in_explorer(path):
@@ -708,6 +782,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._filtered_items      : List[Tuple[str, float]] = []
         self._spec_order          : Dict[str, int]          = {}
         self._done_req_indices    : set                     = set()   # 견적 완료된 의뢰행 인덱스
+        self._req_of_path         : Dict[str, int]          = {}      # 만든 견적서 → 그 의뢰행 (삭제하면 완료 표시를 지운다)
         self._pending_req_indices : List[int]               = []      # 현재 생성 중인 의뢰행 인덱스
 
         self._filter_timer  : QTimer                          = QTimer(self)
@@ -860,6 +935,28 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         f = btn.font(); f.setPointSize(10); f.setBold(True); btn.setFont(f)
         btn.clicked.connect(slot); return btn
 
+    # 단축키: (키, 이름, 누를 버튼 속성). 버튼이 꺼져 있으면(단계가 안 됐으면) 아무 일도 없다.
+    _SHORTCUTS = (
+        ("Ctrl+1", "통합양식 LOAD", "btn_step1"),
+        ("Ctrl+2", "의뢰파일 LOAD", "btn_step2"),
+        ("Ctrl+G", "견적서 생성", "btn_gen_quote"),
+        ("Ctrl+Shift+G", "갑지 생성", "btn_gen_cover"),
+        ("Ctrl+E", "제출용 엑셀 생성", "btn_submit_xls"),
+        ("Ctrl+L", "견적서 LIST", "btn_list"),
+    )
+
+    def _bind_shortcuts(self) -> None:
+        """툴바 버튼에 단축키를 달고, 버튼 툴팁에 단축키를 함께 적는다."""
+        self._shortcuts = []
+        for key, name, attr in self._SHORTCUTS:
+            btn = getattr(self, attr)
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)    # 이 화면 안에서만
+            sc.activated.connect(btn.click)                 # 꺼진 버튼은 click() 해도 아무 일 없다
+            self._shortcuts.append(sc)
+            tip = btn.toolTip()
+            btn.setToolTip(f"{name} ({key})" + (f"\n{tip}" if tip else ""))
+
     # ── 툴바 ──────────────────────────────────
     def _build_toolbar(self) -> QWidget:
         bar = QWidget(); bar.setFixedHeight(58)
@@ -882,6 +979,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         f = btn_list.font(); f.setPointSize(10); f.setBold(True); btn_list.setFont(f)
         tint_button(btn_list, "#E8EAF6")
         btn_list.clicked.connect(self._open_quote_list_window)
+        self.btn_list = btn_list
 
         sep = QFrame(); sep.setFrameShape(QFrame.VLine); sep.setFrameShadow(QFrame.Sunken)
 
@@ -892,6 +990,12 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         h.addWidget(self.btn_gen_cover)
         h.addWidget(self.btn_submit_xls)
         h.addWidget(btn_list)
+        self._bind_shortcuts()
+        keys = QLabel("단축키 안내")             # 마우스를 올리면 전체 목록
+        keys.setStyleSheet("color: #5C6475; padding: 0 4px; text-decoration: underline dotted;")
+        keys.setCursor(Qt.WhatsThisCursor)
+        keys.setToolTip("단축키\n" + "\n".join(f"  {k:<14}{name}" for k, name, _b in self._SHORTCUTS))
+        h.addWidget(keys)
         self.lbl_last = QLabel("")          # 방금 한 일 (작업로그 창을 대신한다)
         self.lbl_last.setStyleSheet("color: #5C6475;")
         self.lbl_last.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -1040,7 +1144,47 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             d5=st.code_5d,
             rules=review_rules.load(st.template_path))
         review.checks.extend(quote_review.Check(quote_review.INFO, n) for n in self._notices)
+        if any(sl.specs for sl in review.flow + review.base + review.others):   # 품목을 담기 시작했을 때만
+            review.checks.extend(
+                quote_review.Check(quote_review.YELLOW, f"{name} 미입력 — 견적서에 '입력필요'로 나갑니다 (옵션)")
+                for name in self._missing_dom_options())
         return review
+
+    def _missing_dom_options(self) -> List[str]:
+        """국내 견적서에 꼭 넣어야 하는데 비어 있는 옵션. 비우면 양식의 '입력필요' 가 그대로 나간다."""
+        st = self.state
+        if (st.quote_type or "국내") != "국내":
+            return []
+        return [name for name, filled in (("설비수량", st.equip_qty), ("실반입라인", st.actual_line))
+                if not filled]
+
+    def _confirm_dom_options(self) -> bool:
+        """설비수량·실반입라인이 비어 있으면 생성 전에 묻는다. 계속하면 True."""
+        while True:
+            missing = self._missing_dom_options()
+            if not missing:
+                return True
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("옵션 미입력")
+            box.setText(f"{'·'.join(missing)}이(가) 비어 있습니다.\n"
+                        "이대로 만들면 견적서에 '입력필요'로 나갑니다.")
+            b_input = box.addButton("옵션에서 입력", QMessageBox.AcceptRole)
+            b_go = box.addButton("그대로 생성", QMessageBox.DestructiveRole)
+            box.addButton("취소", QMessageBox.RejectRole)
+            box.setDefaultButton(b_input)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is b_go:
+                return True
+            if clicked is not b_input:
+                return False
+            if "설비수량" in missing:
+                self._change_equip_qty()
+            if "실반입라인" in missing:
+                self._change_actual_line()
+            if self._missing_dom_options() == missing:      # 입력 창을 그냥 닫았다 → 다시 묻는다
+                continue
 
     def _refresh_review(self) -> None:
         try:
@@ -1298,6 +1442,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.lbl_actual_line_disp.setText(self.state.actual_line or "-")
         self.lbl_exh_size_disp.setText(str(self.state.exh_size) if self.state.exh_size else "-")
         self.lbl_comm_module_disp.setText(comm_module_text(self.state.comm_modules) or "-")
+        if hasattr(self, "_review_timer"):
+            self._schedule_review()                 # 설비수량·실반입라인 미입력 점검을 바로 갱신
 
         applied = bool(self.state.pump_credit or self.state.rack_credit)
         if applied:
@@ -1503,6 +1649,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
 
     def _fill_req_table(self, rows: List[Dict[str, Any]]) -> None:
         self._done_req_indices = set()   # 새 의뢰파일 로드 시 완료 이력 초기화
+        self._req_of_path = {}
         self.req_table.setRowCount(0)
         self.chk_req_all.blockSignals(True); self.chk_req_all.setCheckState(Qt.Unchecked); self.chk_req_all.blockSignals(False)
         for i, rd in enumerate(rows):
@@ -2102,6 +2249,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         if qtype == "미국" and not self.state.us_info.get("tool"):
             self._open_options("us")
             if not self.state.us_info.get("tool"): return
+        if qtype == "국내" and not self._confirm_dom_options():
+            return
         # 생성 전 점검 — 판단이 필요한 항목이 남아 있으면 한 번 더 묻는다
         review = self._make_review()
         if review.red:
@@ -2152,6 +2301,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                 if i < len(self._pending_req_indices):
                     idx = self._pending_req_indices[i]
                     self._done_req_indices.add(idx)
+                    self._req_of_path[os.path.normpath(path)] = idx
                     self._mark_req_done(idx)
             else:
                 failures.append((s(rd.get("Z")) or f"{i + 1}번째 행", err))
@@ -2403,6 +2553,30 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                 it.setBackground(color)
                 it.setData(_ReqRowDelegate.DONE_ROLE, True)
 
+    def _unmark_req_done(self, row: int) -> None:
+        """완료 표시를 지운다 — 그 의뢰의 견적서를 지웠을 때."""
+        self._done_req_indices.discard(row)
+        for col in range(1, self.req_table.columnCount()):
+            it = self.req_table.item(row, col)
+            if it:
+                it.setBackground(QBrush())
+                it.setData(_ReqRowDelegate.DONE_ROLE, False)
+        self.req_table.viewport().update()
+
+    def _on_list_removed(self, paths: List[str], deleted: bool) -> None:
+        """견적서 LIST 에서 빠진 파일들. 디스크에서 지웠으면 그 의뢰행의 완료 표시도 지운다
+        (같은 의뢰로 만든 다른 견적서가 아직 있으면 남긴다)."""
+        drop = {os.path.normpath(p) for p in paths}
+        self._list_all_files = [p for p in self._list_all_files if os.path.normpath(p) not in drop]
+        self._submit_paths = {p for p in self._submit_paths if os.path.normpath(p) not in drop}
+        if deleted:
+            rows = {self._req_of_path.pop(p) for p in drop if p in self._req_of_path}
+            still = {r for p, r in self._req_of_path.items() if os.path.exists(p)}
+            for row in rows - still:
+                self._unmark_req_done(row)
+        self._log(f"견적서 LIST: {len(paths)}개 {'삭제' if deleted else '목록에서 뺌'}")
+        self._schedule_review()
+
     def _show_req_info(self, pos) -> None:
         """의뢰 행 우클릭 → 그 행의 전체 정보를 바로 띄운다(툴팁은 뜨기까지 기다려야 한다)."""
         row = self.req_table.rowAt(pos.y())
@@ -2502,6 +2676,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         """견적서 LIST 독립 창을 열거나 앞으로 가져온다."""
         if self._quote_list_window is None:
             self._quote_list_window = _QuoteListWindow(self)
+            self._quote_list_window.removed.connect(self._on_list_removed)
             self._quote_list_window.refresh_session(
                 self._list_all_files, frozenset(self._submit_paths))
         self._quote_list_window.show_and_raise()

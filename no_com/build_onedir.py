@@ -171,6 +171,7 @@ _QT_PAGE_MODS = _QT_MODS + ["PySide6.QtSvg", "PySide6.QtPrintSupport"]
 _WIN32_MODS = [
     "pythoncom", "pywintypes", "win32api", "win32com", "win32com.client",
     "win32con", "win32timezone",
+    "win32com.shell",   # 견적서 LIST 삭제 — 탐색기와 같은 방식(SHFileOperation)
     # win32com.server: 앱이 COM 서버 기능을 사용하지 않으므로 제외
 ]
 # 앱별 프로필: (진입 스크립트, exe 이름, hiddenimports, excludes, binaries, datas)

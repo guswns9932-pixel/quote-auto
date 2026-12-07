@@ -129,7 +129,7 @@ def cleanup_stale_temp(folder: str) -> int:
 # 이름을 바꿔 EXCEL.EXE 가 차단됐다. 그래서
 #   ① 파일 하나는 PDF 저장 한 번으로 끝낸다(_export_once) — 시트 수만큼 → 1번
 #   ② 그래도 1분에 MAX_EXPORTS_PER_MIN 번을 넘지 않게 잠깐 쉬었다 간다(_throttle)
-MAX_EXPORTS_PER_MIN = 20
+MAX_EXPORTS_PER_MIN = 45     # 보안 프로그램 기준(1분에 이름 변경 50회)보다 조금 낮게
 _export_times: List[float] = []
 
 

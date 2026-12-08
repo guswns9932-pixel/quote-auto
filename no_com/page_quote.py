@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QMenu, QMessageBox,
     QProgressDialog, QPushButton, QSizePolicy, QSpinBox, QSplitter, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QTabWidget,
-    QTableWidget, QTableWidgetItem, QTextEdit,
+    QTableWidget, QTableWidgetItem, QTextEdit, QToolTip,
     QVBoxLayout, QWidget,
 )
 
@@ -565,6 +565,50 @@ def _delete_like_explorer(paths: List[str], parent: Optional[QWidget] = None) ->
     return [p for p in paths if not os.path.exists(p)]
 
 
+class _ClickTipLabel(QLabel):
+    """누르면(왼쪽·오른쪽 모두) 툴팁을 기다리지 않고 바로 띄우는 라벨. 마우스를 올려도 그대로 뜬다."""
+
+    def mousePressEvent(self, event) -> None:
+        QToolTip.showText(event.globalPosition().toPoint(), self.toolTip(), self)
+        event.accept()
+
+
+_DETAIL_ROLE = Qt.UserRole + 1            # 견적서 LIST 항목 오른쪽의 회색 글씨 (PUMP · 만든 시각)
+
+
+def _list_detail(path: str) -> Tuple[str, str]:
+    """(PUMP 모델, 만든 시각). PUMP 는 견적서에 적어 둔 값 — 기록이 없는 예전 파일·갑지는 ''.
+    시각은 오늘이면 '14:32', 아니면 '12/05 14:32'."""
+    from datetime import datetime as _dt
+    try:
+        import quote_fingerprint
+        pump = (quote_fingerprint.read_props(path).get("pump") or "").replace("_", " / ")
+    except Exception:
+        pump = ""
+    try:
+        t = _dt.fromtimestamp(os.path.getmtime(path))
+        when = t.strftime("%H:%M") if t.date() == _dt.now().date() else t.strftime("%m/%d %H:%M")
+    except OSError:
+        when = ""
+    return pump, when
+
+
+class _ListDetailDelegate(QStyledItemDelegate):
+    """견적서 LIST 항목: 왼쪽에 이름, 오른쪽에 회색으로 PUMP · 만든 시각."""
+
+    def paint(self, painter, option, index) -> None:
+        super().paint(painter, option, index)
+        detail = index.data(_DETAIL_ROLE)
+        if not detail:
+            return
+        painter.save()
+        selected = bool(option.state & QStyle.State_Selected)
+        painter.setPen(option.palette.highlightedText().color() if selected else QColor("#7A8190"))
+        r = option.rect.adjusted(0, 0, -8, 0)
+        painter.drawText(r, Qt.AlignRight | Qt.AlignVCenter, detail)
+        painter.restore()
+
+
 _LIST_HINT = "더블클릭: 열기 · 우클릭: 폴더 열기 / 목록에서 빼기 / 삭제 · Delete: 삭제"
 
 
@@ -579,6 +623,7 @@ class _QuoteListWindow(FoldableWindow):
         self.resize(480, 620)
         # (tool, label, full_path) — 추가 시점에 한 번만 파싱해 캐시
         self._session_entries: List[Tuple[str, str, str]] = []
+        self._details: Dict[str, Tuple[str, str]] = {}      # 경로 → (PUMP, 시각) — 한 번만 읽는다
         self._build()
 
     def _build(self) -> None:
@@ -592,9 +637,9 @@ class _QuoteListWindow(FoldableWindow):
         v.addLayout(title_row)
 
         filter_row = QHBoxLayout(); filter_row.setSpacing(6)
-        lbl_f = QLabel("설비호기:"); lbl_f.setFixedWidth(52)
+        lbl_f = QLabel("찾기:"); lbl_f.setFixedWidth(36)
         self.edit_filter = QLineEdit()
-        self.edit_filter.setPlaceholderText("설비호기 입력 → 실시간 필터")
+        self.edit_filter.setPlaceholderText("설비호기 또는 PUMP 입력 → 실시간 필터")
         self.edit_filter.setFixedHeight(24)
         self.edit_filter.setClearButtonEnabled(True)
         self.edit_filter.textChanged.connect(self._apply_filter)
@@ -603,6 +648,7 @@ class _QuoteListWindow(FoldableWindow):
 
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QAbstractItemView.ExtendedSelection)   # Ctrl/Shift 로 여러 개
+        self.list_widget.setItemDelegate(_ListDetailDelegate(self.list_widget))
         self.list_widget.itemDoubleClicked.connect(self._open_item)
         self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self._show_item_menu)
@@ -647,10 +693,15 @@ class _QuoteListWindow(FoldableWindow):
         keyword = self.edit_filter.text().strip().lower()
         self.list_widget.clear()
 
+        def detail(full: str) -> Tuple[str, str]:
+            if full not in self._details:
+                self._details[full] = _list_detail(full)
+            return self._details[full]
+
         filtered = [
             (tool, label, full)
             for tool, label, full in self._session_entries
-            if not keyword or keyword in label.lower()
+            if not keyword or keyword in label.lower() or keyword in detail(full)[0].lower()
         ]
 
         # 중복 레이블 카운트: 두 번째부터 (2), (3) … 표시
@@ -668,6 +719,8 @@ class _QuoteListWindow(FoldableWindow):
                 display = label
             item = QListWidgetItem(display)
             item.setData(Qt.UserRole, full)
+            pump, when = detail(full)
+            item.setData(_DETAIL_ROLE, "  ·  ".join(x for x in (pump, when) if x))
             item.setToolTip(f"{full}\n\n{_LIST_HINT}")
             if tool == "":
                 item.setBackground(QBrush(QColor(255, 153, 153)))   # 갑지: 연빨강
@@ -783,6 +836,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._spec_order          : Dict[str, int]          = {}
         self._done_req_indices    : set                     = set()   # 견적 완료된 의뢰행 인덱스
         self._req_of_path         : Dict[str, int]          = {}      # 만든 견적서 → 그 의뢰행 (삭제하면 완료 표시를 지운다)
+        self._items_from_row      : Optional[int]           = None    # 품목을 불러온(더블클릭한) 의뢰행
         self._pending_req_indices : List[int]               = []      # 현재 생성 중인 의뢰행 인덱스
 
         self._filter_timer  : QTimer                          = QTimer(self)
@@ -814,6 +868,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         for sig in (m.rowsInserted, m.rowsRemoved, m.dataChanged, m.modelReset):
             sig.connect(self._schedule_review)
         self.req_table.currentCellChanged.connect(self._schedule_review)
+        self.req_table.currentCellChanged.connect(lambda *_: self._update_quote_info())
         self._refresh_review()
 
         sc = QShortcut(QKeySequence.Delete, self)
@@ -991,9 +1046,11 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         h.addWidget(self.btn_submit_xls)
         h.addWidget(btn_list)
         self._bind_shortcuts()
-        keys = QLabel("단축키 안내")             # 마우스를 올리면 전체 목록
+        keys = _ClickTipLabel("단축키 안내")     # 누르거나 마우스를 올리면 전체 목록
         keys.setStyleSheet("color: #5C6475; padding: 0 4px; text-decoration: underline dotted;")
-        keys.setCursor(Qt.WhatsThisCursor)
+        keys.setCursor(Qt.PointingHandCursor)
+        keys.setContextMenuPolicy(Qt.PreventContextMenu)   # 오른쪽 클릭도 목록을 띄운다
+        self.lbl_shortcuts = keys
         keys.setToolTip("단축키\n" + "\n".join(f"  {k:<14}{name}" for k, name, _b in self._SHORTCUTS))
         h.addWidget(keys)
         self.lbl_last = QLabel("")          # 방금 한 일 (작업로그 창을 대신한다)
@@ -1650,6 +1707,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
     def _fill_req_table(self, rows: List[Dict[str, Any]]) -> None:
         self._done_req_indices = set()   # 새 의뢰파일 로드 시 완료 이력 초기화
         self._req_of_path = {}
+        self._items_from_row = None
         self.req_table.setRowCount(0)
         self.chk_req_all.blockSignals(True); self.chk_req_all.setCheckState(Qt.Unchecked); self.chk_req_all.blockSignals(False)
         for i, rd in enumerate(rows):
@@ -1707,7 +1765,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._on_req_check()
 
     def _update_quote_info(self) -> None:
-        checked = self._checked_req_rows()
+        checked = self._target_req_rows()               # 체크 → 클릭 → 첫 행 (생성 대상과 같다)
         if not checked or not self.state.request_rows:
             self.lbl_pr.setText("PR: -"); self.lbl_item.setText("항번: -")
             self.lbl_line.setText("라인공정: -"); self.lbl_investor.setText("투자자: -")
@@ -1722,6 +1780,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
     def _on_req_double_click(self, row: int, _col: int) -> None:
         if row >= len(self.state.request_rows): return
         rd = self.state.request_rows[row]
+        self._items_from_row = row
 
         def _match(text: str, choices: List[str]) -> Optional[str]:
             t = normalize_token(text)
@@ -2249,6 +2308,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         if qtype == "미국" and not self.state.us_info.get("tool"):
             self._open_options("us")
             if not self.state.us_info.get("tool"): return
+        if not self._confirm_target_row(qtype):
+            return
         if qtype == "국내" and not self._confirm_dom_options():
             return
         # 생성 전 점검 — 판단이 필요한 항목이 남아 있으면 한 번 더 묻는다
@@ -2527,15 +2588,54 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._log(f"제출용 엑셀 생성 완료: {out}")
         done_with_folder(self, "완료", f"제출용 엑셀 생성 완료\n{os.path.basename(out)}", out)
 
-    def _pick_rd_index(self) -> int:
-        """클릭(선택)된 행 → 체크된 첫 번째 행 → 0 순으로 의뢰행 인덱스 반환."""
+    def _target_req_rows(self) -> List[int]:
+        """견적서를 만들 의뢰행들 — 체크한 행 → (없으면) 클릭한 행 → (없으면) 첫 행.
+        생성·화면 위 요약·점검 목록이 모두 이 기준을 따른다."""
+        n = len(self.state.request_rows)
+        checked = [i for i in self._checked_req_rows() if i < n]
+        if checked:
+            return checked
         cur = self.req_table.currentRow()
-        if 0 <= cur < len(self.state.request_rows):
-            return cur
-        checked = self._checked_req_rows()
-        if checked and checked[0] < len(self.state.request_rows):
-            return checked[0]
-        return 0 if self.state.request_rows else -1
+        if 0 <= cur < n:
+            return [cur]
+        return [0] if n else []
+
+    def _pick_rd_index(self) -> int:
+        """한 건만 만들 때의 의뢰행 (_target_req_rows 의 첫 행). 없으면 -1."""
+        rows = self._target_req_rows()
+        return rows[0] if rows else -1
+
+    def _req_name(self, idx: int) -> str:
+        rd = self.state.request_rows[idx] if 0 <= idx < len(self.state.request_rows) else {}
+        return s(rd.get("Z")) or f"{idx + 1}번째 행"
+
+    def _confirm_target_row(self, qtype: str) -> bool:
+        """체크한 행이 품목을 불러온 행과 다르거나, 중국·미국인데 여러 행을 체크했으면 묻는다."""
+        targets = self._target_req_rows()
+        if not targets:
+            return True
+        if qtype != "국내" and len(targets) > 1:
+            if QMessageBox.question(
+                    self, "한 건만 만듭니다",
+                    f"{qtype} 견적서는 한 번에 한 건만 만듭니다.\n"
+                    f"체크한 {len(targets)}개 중 첫 번째인 {self._req_name(targets[0])}(으)로 만들까요?"
+            ) != QMessageBox.Yes:
+                return False
+        if qtype == "국내" and len(targets) > 1:
+            return True                     # 일괄 생성 — 담은 품목을 체크한 행 모두에 쓴다(지금까지와 같다)
+        src, idx = self._items_from_row, targets[0]
+        if src is None or src == idx or not self._snapshot_items():
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("생성 대상 확인")
+        box.setText(f"품목은 {self._req_name(src)}에서 불러왔는데,\n"
+                    f"견적서는 {self._req_name(idx)}(으)로 만듭니다.")
+        go = box.addButton(f"{self._req_name(idx)}(으)로 생성", QMessageBox.AcceptRole)
+        box.addButton("취소", QMessageBox.RejectRole)
+        box.setDefaultButton(go)
+        box.exec()
+        return box.clickedButton() is go
 
     def _pick_rd(self) -> Dict[str, Any]:
         idx = self._pick_rd_index()

@@ -252,6 +252,12 @@ WHATS_NEW = [
         "title": "견적서 LIST에서 삭제",
         "desc": "견적서 LIST에서 우클릭이나 Delete 키로 파일을 바로 지울 수 있습니다.",
     },
+    {
+        "id": "2026-12-08-quote-list-pump",
+        "app": "quote",
+        "title": "견적서 LIST에 PUMP 표시",
+        "desc": "견적서 LIST에서 PUMP 모델과 만든 시각을 보고 PUMP로 찾을 수 있습니다.",
+    },
 ]
 
 

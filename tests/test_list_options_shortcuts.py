@@ -206,3 +206,97 @@ def test_shortcuts_and_tooltips(page):
     page.btn_step2.clicked.connect(lambda: opened.append(1))
     keys["Ctrl+2"].activated.emit()
     assert opened == []                                          # 꺼진 단계의 버튼은 눌리지 않는다
+
+
+# ── 생성 대상: 체크 우선 ─────────────────────────────────────────
+def _rows(page, n=3):
+    page._fill_req_table([dict(REQ, row_idx=i + 2, Z=f"H00{i + 1}") for i in range(n)])
+    page.state.request_rows = [dict(REQ, row_idx=i + 2, Z=f"H00{i + 1}") for i in range(n)]
+
+
+def _check(page, *rows):
+    from widgets import get_checkbox_from_cell
+    for r in range(page.req_table.rowCount()):
+        get_checkbox_from_cell(page.req_table.cellWidget(r, 0)).setChecked(r in rows)
+
+
+def test_checked_row_wins_over_clicked_row(page):
+    _rows(page)
+    page.req_table.setCurrentCell(0, 1)                      # H001 을 클릭해 둔 채
+    _check(page, 1)                                           # H002 만 체크
+    assert page._pick_rd_index() == 1 and page._pick_rd()["Z"] == "H002"
+    assert page.lbl_pr.text() == "PR: PR1"                    # 화면 위 요약도 같은 행
+    _check(page)                                              # 체크를 다 풀면 클릭한 행
+    assert page._pick_rd_index() == 0
+
+
+def test_asks_when_items_came_from_another_row(page, monkeypatch):
+    _rows(page)
+    page._items_from_row = 0                                  # H001 을 더블클릭해 품목을 불러왔다
+    page._add_row("PUMP", "P", 1, 1000)
+    _check(page, 2)
+    seen = _press(monkeypatch, "취소")
+    assert page._confirm_target_row("국내") is False
+    assert "H001" in seen[0] and "H003" in seen[0]
+    _press(monkeypatch, "H003(으)로 생성")
+    assert page._confirm_target_row("국내") is True
+    _check(page, 0)                                           # 같은 행이면 묻지 않는다
+    assert page._confirm_target_row("국내") is True
+    _check(page, 1, 2)                                        # 국내 일괄 생성은 지금처럼
+    assert page._confirm_target_row("국내") is True
+
+
+def test_china_with_several_checked_rows_asks(page, monkeypatch):
+    _rows(page)
+    _check(page, 1, 2)
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.No)
+    assert page._confirm_target_row("중국") is False
+    assert "한 건만" in asked[0] and "H002" in asked[0]
+
+
+# ── 단축키 안내: 누르면 바로 ──────────────────────────────────────
+def test_shortcut_hint_shows_on_click(page, monkeypatch):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QToolTip
+    shown = []
+    monkeypatch.setattr(QToolTip, "showText", lambda pos, text, w=None, *a: shown.append(text))
+    lbl = page.lbl_shortcuts
+    for button in (Qt.LeftButton, Qt.RightButton):
+        ev = QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(3, 3), QPointF(3, 3),
+                         button, button, Qt.NoModifier)
+        lbl.mousePressEvent(ev)
+    assert len(shown) == 2 and "Ctrl+G" in shown[0] and lbl.contextMenuPolicy() == Qt.PreventContextMenu
+
+
+# ── 견적서 LIST: PUMP · 시각, PUMP 로 찾기 ─────────────────────────
+def test_list_shows_pump_and_time_and_filters_by_pump(page, tmp_path):
+    import page_quote
+    import quote_fingerprint
+    from openpyxl import Workbook
+
+    def quote(name, pump):
+        wb = Workbook()
+        quote_fingerprint.write(wb, "x", tool=name.split("_")[-1][:-5], pump=pump)
+        p = tmp_path / name
+        wb.save(p)
+        return str(p)
+
+    a = quote("대외비_251208_LOT베큠_L1_김_H001.xlsx", "LD105_LD120")
+    b = quote("대외비_251208_LOT베큠_L1_김_H002.xlsx", "A100")
+    page._add_done(a); page._add_done(b)
+    page._open_quote_list_window()
+    win = page._quote_list_window
+    details = {win.list_widget.item(i).data(page_quote._DETAIL_ROLE) for i in range(win.list_widget.count())}
+    assert any(d.startswith("LD105 / LD120  ·  ") for d in details)
+    assert any(d.startswith("A100  ·  ") for d in details)
+    win.edit_filter.setText("ld120")                          # PUMP 로도 찾는다
+    assert win.list_widget.count() == 1 and win.list_widget.item(0).data(Qt_UserRole()) == a
+    win.edit_filter.setText("H002")
+    assert win.list_widget.count() == 1
+
+
+def Qt_UserRole():
+    from PySide6.QtCore import Qt
+    return Qt.UserRole

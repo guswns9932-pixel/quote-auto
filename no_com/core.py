@@ -112,6 +112,16 @@ def parse_invest_info(g_val: Any) -> str:
 # (통합양식의 `설정` 시트에서 바꿀 수 있다). 여기 남은 것은 전자서명이
 # 견적서 파일에서 서명 대상 시트를 고를 때 쓰는 이름뿐이다 — 전자서명은
 # 통합양식 없이 견적서 파일만 받으므로 설정 시트를 볼 수 없다.
+# 옵션 '통신모듈' 에서 고를 수 있는 것 — 이 순서로 ", " 로 이어 적는다
+COMM_MODULES = ("D/A", "LEP", "IMS")
+
+
+def comm_module_text(selected) -> str:
+    """고른 통신모듈을 정해진 순서로 이어 붙인다. 예: ['IMS', 'D/A'] → 'D/A, IMS'."""
+    chosen = set(selected or ())
+    return ", ".join(m for m in COMM_MODULES if m in chosen)
+
+
 class SheetName:
     SPEC        = "사양서"
     SIGN_SPEC   = "현업 사인용 사양서"
@@ -162,3 +172,5 @@ class QuoteState:
     equip_qty   : int = 0    # 사양서!A43
     actual_line : str = ""   # 현업 사인용 사양서!B6
     exh_size    : int = 0    # 입고검수확인서!D27
+    # 통신모듈 — 고른 것들(COMM_MODULES 순서). 비어 있으면 입고검수확인서!D35 의 수식을 그대로 둔다.
+    comm_modules : List[str] = field(default_factory=list)

@@ -8,11 +8,14 @@ widgets.py
 from __future__ import annotations
 
 import logging
-from typing import Callable, List, Optional, Tuple
+import os
+import subprocess
+import sys
+from typing import Callable, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import Qt, QTimer, QPointF, QMimeData
+from PySide6.QtCore import Qt, QTimer, QPointF, QMimeData, QUrl
 from PySide6.QtGui import (
-    QAction, QBrush, QColor, QDrag, QKeySequence, QPixmap, QShortcut,
+    QAction, QBrush, QColor, QDesktopServices, QDrag, QKeySequence, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QDialog,
@@ -26,6 +29,62 @@ from PySide6.QtWidgets import (
 from core import fmt_krw, s, to_float
 
 logger = logging.getLogger("QuoteApp")
+
+
+# ══════════════════════════════════════════════
+# 생성물 폴더 열기
+# ══════════════════════════════════════════════
+
+def folder_target(paths: Sequence[str]) -> str:
+    """생성물들을 보여 줄 곳. 파일 하나면 그 파일, 한 폴더에 여럿이면 그 폴더,
+    여러 폴더로 나뉘었으면 그 폴더들을 모두 담은 상위 폴더."""
+    paths = [p for p in paths if p]
+    if not paths:
+        return ""
+    if len(paths) == 1:
+        return paths[0]
+    dirs = {os.path.dirname(os.path.abspath(p)) for p in paths}
+    if len(dirs) == 1:
+        return dirs.pop()
+    try:
+        return os.path.commonpath(sorted(dirs))
+    except ValueError:              # 드라이브가 서로 다르다
+        return sorted(dirs)[0]
+
+
+def open_in_explorer(target: str) -> bool:
+    """탐색기로 연다. 파일이면 그 파일이 선택된 채로 폴더를, 폴더면 그 폴더를 연다."""
+    if not target:
+        return False
+    target = os.path.normpath(target)
+    try:
+        if os.path.isfile(target):
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", target])
+                return True
+            target = os.path.dirname(target)
+        if not os.path.isdir(target):
+            return False
+        if sys.platform == "win32":
+            os.startfile(target)
+            return True
+        return QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+    except Exception:
+        logger.warning("폴더 열기 실패: %s", target, exc_info=True)
+        return False
+
+
+def done_with_folder(parent: Optional[QWidget], title: str, text: str,
+                     target: str, warning: bool = False) -> None:
+    """완료 안내창 — [확인] 옆에 [폴더 열기] 를 둔다. 누르면 생성물이 있는 폴더를 연다."""
+    box = QMessageBox(QMessageBox.Warning if warning else QMessageBox.Information,
+                      title, text, QMessageBox.Ok, parent)
+    btn = box.addButton("폴더 열기", QMessageBox.ActionRole) if target else None
+    box.setDefaultButton(QMessageBox.Ok)
+    box.exec()
+    if btn is not None and box.clickedButton() is btn:
+        if not open_in_explorer(target):
+            QMessageBox.warning(parent, "폴더 열기", f"폴더를 열 수 없습니다.\n{target}")
 
 
 # ══════════════════════════════════════════════

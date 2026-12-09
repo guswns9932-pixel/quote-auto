@@ -38,7 +38,7 @@ import quote_config
 import quote_fingerprint
 from excel_com import _clear_clipboard
 from core import (
-    QuoteState,
+    QuoteState, comm_module_text,
     ensure_dir, safe_filename, s, to_float, unique_path,
     exe_dir,
 )
@@ -1106,6 +1106,9 @@ def _fill_domestic(state: QuoteState,
     investor = s(state.investor_name) or cfg["default.investor"]
     ws_spec[cfg["dom.cell_investor"]] = cfg.text("dom.investor_text", 투자자=investor)
 
+    # ③-0 보증기간 — 옵션 값을 사양서에 적는다(갑지는 견적서에 적어 둔 이 값을 따른다)
+    ws_spec[cfg["dom.cell_warranty"]] = cfg.text("dom.warranty_text", 보증=state.warranty_years)
+
     # ③-1 옵션에서 지정한 설비수량/실반입라인/Exh Size — 값이 있을 때만 기입.
     #     0/빈 문자열(=옵션 미설정)이면 템플릿 원본 셀을 건드리지 않는다.
     if state.equip_qty:
@@ -1114,6 +1117,11 @@ def _fill_domestic(state: QuoteState,
         ws_sign[cfg["dom.cell_actual_line"]] = state.actual_line
     if state.exh_size:
         ws_incoming[cfg["dom.cell_exh_size"]] = int(state.exh_size)
+    # 통신모듈 — 고르지 않으면 칸의 자동 수식(사양서 품목으로 판단)을 그대로 둔다.
+    # PUMP 만 견적하면 이 칸이 든 RACK 점검 행들은 아래 ⑤-c 에서 숨겨진다.
+    comm = comm_module_text(state.comm_modules)
+    if comm:
+        ws_incoming[cfg["dom.cell_comm_module"]] = comm
 
     # 금액 계산은 quote_calc 한곳에서 — 화면의 금액 미리보기와 같은 식을 쓴다
     calc = quote_calc.domestic(items, to_float(rd.get("H")), cfg["credit.pump_keyword"])
@@ -1277,7 +1285,8 @@ def _fill_domestic(state: QuoteState,
 
     _reset_sheet_selections(wb)
     quote_fingerprint.write(wb, quote_fingerprint.make("국내", rd, items, state),
-                            tool=s(rd.get("Z")), line=s(rd.get("K")), pump=names["PUMP"])
+                            tool=s(rd.get("Z")), line=s(rd.get("K")), pump=names["PUMP"],
+                            warranty=state.warranty_years)
     wb.save(path)
     if wb_cache is None:
         wb.close()          # 재사용 워크북은 호출자가 닫는다
@@ -1410,7 +1419,8 @@ def _fill_china(state: QuoteState, items: List[Dict[str, Any]]) -> str:
     _keep_only_sheets(wb, [cfg["sheet.quote_cn"]])
     _reset_sheet_selections(wb)
     quote_fingerprint.write(wb, quote_fingerprint.make("중국", {}, items, state),
-                            tool=s(info.get("tool")), line=s(info.get("line")), pump=names["PUMP"])
+                            tool=s(info.get("tool")), line=s(info.get("line")), pump=names["PUMP"],
+                            warranty=state.warranty_years)
     wb.save(path)
     wb.close()
     restore_header_footer_images(state.template_path, path)
@@ -1475,7 +1485,8 @@ def _fill_us(state: QuoteState, items: List[Dict[str, Any]]) -> str:
     _keep_only_sheets(wb, [cfg["sheet.quote_us"]])
     _reset_sheet_selections(wb)
     quote_fingerprint.write(wb, quote_fingerprint.make("미국", {}, items, state),
-                            tool=s(info.get("tool")), line=s(info.get("site")), pump=names["PUMP"])
+                            tool=s(info.get("tool")), line=s(info.get("site")), pump=names["PUMP"],
+                            warranty=state.warranty_years)
     wb.save(path)
     wb.close()
     restore_header_footer_images(state.template_path, path)
@@ -1633,6 +1644,19 @@ def _needs_excel_values(path: str, cfg: Optional[quote_config.QuoteConfig] = Non
     except Exception as e:
         logger.warning("Excel 필요 여부 판단 실패 (%s): %s — Excel 로 읽는다", path, e)
         return True
+
+
+def source_warranties(paths: List[str]) -> Dict[int, int]:
+    """견적서들에 적어 둔 보증기간(년) → 그 견적서 수. 기록이 없는 파일(이 기능 전에 만든 것)은 빠진다."""
+    out: Dict[int, int] = {}
+    for p in paths:
+        try:
+            years = int(quote_fingerprint.read_props(p).get("warranty") or 0)
+        except (TypeError, ValueError):
+            years = 0
+        if years > 0:
+            out[years] = out.get(years, 0) + 1
+    return out
 
 
 def _generate_cover_impl(

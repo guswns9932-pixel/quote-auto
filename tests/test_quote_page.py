@@ -133,6 +133,7 @@ def test_code_map_suggestion_can_be_added_from_the_diagram(page, quote_template)
 def test_generate_asks_before_proceeding_with_red_items(page, quote_template, monkeypatch):
     _load_template(page, quote_template)
     page._add_row("RACK", "양식에 없는 품목", 1, 0)
+    page.state.equip_qty, page.state.actual_line = 1, "L1"   # 옵션 미입력 확인은 따로 시험한다
     asked = []
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.No)
     page._generate_quote()

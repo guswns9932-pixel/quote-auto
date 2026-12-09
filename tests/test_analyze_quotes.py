@@ -107,3 +107,68 @@ def test_skips_broken_files(tmp_path):
     (root / "깨진.xlsx").write_bytes(b"not a zip")
     out = aq.analyze(str(root), str(tmp_path / "분석.xlsx"))
     assert [r["파일"] for r in _table(out, "제외·오류")] == ["깨진.xlsx"]
+
+
+# ── 화면 ─────────────────────────────────────────────────
+@pytest.fixture()
+def gui(tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / "ini"))
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    import analyze_quotes_gui as g
+    monkeypatch.setattr(g.AnalyzeWindow, "_open", staticmethod(lambda p: None))
+    monkeypatch.setattr(g.aq, "_remembered_template", lambda: "")
+    return g
+
+
+def _wait(win):
+    from PySide6.QtWidgets import QApplication
+    import time
+    t = time.time()
+    while (win._worker is None or win._worker.isRunning() or not win.btn_run.isEnabled()) \
+            and time.time() - t < 60:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    QApplication.processEvents()
+
+
+def test_gui_runs_analysis_and_remembers_paths(gui, tmp_path):
+    root = tmp_path / "견적서"
+    root.mkdir()
+    (root / "깨진.xlsx").write_bytes(b"not a zip")
+    win = gui.AnalyzeWindow()
+    win.ed_folder.setText(str(root))
+    win.rb_all.setChecked(True)
+    win._run()
+    _wait(win)
+    assert win._last_out and os.path.isfile(win._last_out)
+    assert os.path.dirname(win._last_out) == str(tmp_path)               # 견적서 폴더 옆
+    assert "견적분석_전체_" in os.path.basename(win._last_out)
+    assert win.btn_open.isEnabled() and win.lbl_status.text().startswith("완료")
+    again = gui.AnalyzeWindow()                                         # 다음에 열면 기억한 폴더
+    assert again.ed_folder.text() == str(root)
+
+
+def test_gui_period_choices(gui):
+    from PySide6.QtCore import QDate
+    win = gui.AnalyzeWindow()
+    win.rb_year.setChecked(True)
+    win.sp_year.setValue(2025)
+    start, end, tag = win.period()
+    assert (start.year, start.month, start.day, end.month, end.day, tag) == (2025, 1, 1, 12, 31, "2025")
+    win.rb_range.setChecked(True)
+    assert win.de_from.isEnabled() and not win.sp_year.isEnabled()
+    win.de_from.setDate(QDate(2026, 3, 1))
+    win.de_to.setDate(QDate(2026, 2, 1))                                # 거꾸로 골라도
+    start, end, tag = win.period()
+    assert (start.month, end.month, tag) == (2, 3, "260201-260301")
+
+
+def test_gui_asks_for_folder(gui, monkeypatch):
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *a: shown.append(a[2]))
+    win = gui.AnalyzeWindow()
+    win.ed_folder.setText("")
+    win._run()
+    assert shown and win._worker is None

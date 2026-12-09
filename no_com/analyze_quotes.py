@@ -4,7 +4,7 @@ analyze_quotes.py
 견적서 폴더(견적서작성이 만든 견적서를 모아 둔 '견적서' 폴더)를 훑어
 내년 단가조정에 쓸 집계 엑셀을 만든다. 견적서작성 프로그램과 따로 돌리는 도구다.
 
-    python analyze_quotes.py                       # 프로그램 폴더의 '견적서' 폴더
+    python analyze_quotes.py                       # 화면(analyze_quotes_gui)으로 실행
     python analyze_quotes.py D:\\견적서 --from 2026-01-01 --to 2026-12-31
     python analyze_quotes.py --template 통합양식.xlsx --out 견적분석.xlsx
 
@@ -28,7 +28,7 @@ import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -262,13 +262,14 @@ def _xlsx_files(root: str) -> Iterable[str]:
 
 
 def scan(root: str, cfg: Optional[quote_config.QuoteConfig] = None,
-         progress: bool = False) -> Scan:
+         progress: Optional[Callable[[int, int], None]] = None) -> Scan:
+    """progress(읽은 수, 전체 수) — 파일마다 불린다."""
     cfg = cfg or quote_config.QuoteConfig()
     out = Scan()
     files = list(_xlsx_files(root))
     for i, path in enumerate(files, 1):
-        if progress and (i % 50 == 0 or i == len(files)):
-            print(f"  읽는 중 {i}/{len(files)}", flush=True)
+        if progress:
+            progress(i, len(files))
         try:
             wb = load_workbook(path, read_only=True, data_only=True)
         except Exception as e:                       # 깨진 파일, 암호 걸린 파일 등
@@ -679,7 +680,7 @@ def build_report(out_path: str, root: str, quotes: List[Quote], dropped: List[Tu
 # ──────────────────────────────────────────────
 def analyze(root: str, out_path: str, template: str = "",
             start: Optional[datetime] = None, end: Optional[datetime] = None,
-            progress: bool = False) -> str:
+            progress: Optional[Callable[[int, int], None]] = None) -> str:
     cfg = quote_config.load(template) if template else quote_config.QuoteConfig()
     sc = scan(root, cfg, progress=progress)
     mark_submitted(sc)
@@ -711,6 +712,9 @@ def _date(text: str) -> datetime:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if argv is None and len(sys.argv) == 1:          # 인자 없이 실행(더블클릭 등) → 화면
+        import analyze_quotes_gui
+        return analyze_quotes_gui.main()
     ap = argparse.ArgumentParser(description="견적서 폴더를 분석해 단가조정용 집계 엑셀을 만듭니다.")
     ap.add_argument("folder", nargs="?", help="견적서 폴더 (기본: 프로그램 폴더의 '견적서')")
     ap.add_argument("--template", default=None, help="통합양식 (현재 단가 비교용, 기본: 이 PC 가 기억한 양식)")
@@ -738,7 +742,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"견적서 폴더: {root}")
     print(f"통합양식: {template or '(없음 — 현재 단가 비교 안 함)'}")
-    analyze(root, out, template, start, end, progress=True)
+    def _print(i: int, n: int) -> None:
+        if i % 50 == 0 or i == n:
+            print(f"  읽는 중 {i}/{n}", flush=True)
+
+    analyze(root, out, template, start, end, progress=_print)
     print(f"완료: {out}")
     if not a.no_open and hasattr(os, "startfile"):
         os.startfile(out)                            # noqa: S606 (Windows 에서 결과 열기)

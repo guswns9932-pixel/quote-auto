@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QPoint, QTimer, Signal
+from PySide6.QtCore import QRect, QSize, Qt, QPoint, QTimer, Signal
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
-    QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
+    QListWidgetItem, QMenu, QProgressBar, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
+    QVBoxLayout, QWidget,
 )
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPainter, QPen
 
 import quote_review as rv
 from core import fmt_krw
@@ -383,6 +384,46 @@ class AmountPanel(QFrame):
 # ══════════════════════════════════════════════
 # 생성 전 점검
 # ══════════════════════════════════════════════
+class _CheckItemDelegate(QStyledItemDelegate):
+    """점검 항목을 직접 그린다 — 바탕·글자·테두리 색을 모두 정해 두고 Windows 테마
+    (선택 색·다크 모드)를 쓰지 않는다. 테마에 맡기면 Windows 11 에서 클릭한 항목이
+    흰 바탕에 흰 글자로 사라지고, 항목 바탕색도 칠해지지 않았다."""
+    PAD_X, PAD_Y, GAP, RADIUS = 6, 5, 3, 4
+    PLAIN_FG = "#5C6475"            # 색이 없는 안내 문구
+
+    def _text_rect(self, rect: QRect) -> QRect:
+        return rect.adjusted(self.PAD_X, self.PAD_Y, -self.PAD_X, -(self.PAD_Y + self.GAP))
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = option.rect
+        box = rect.adjusted(0, 0, -1, -(self.GAP + 1))
+        bg, fg = index.data(Qt.BackgroundRole), index.data(Qt.ForegroundRole)
+        bg = bg.color() if isinstance(bg, QBrush) else None
+        fg = fg.color() if isinstance(fg, QBrush) else QColor(self.PLAIN_FG)
+        clickable = bool(index.flags() & Qt.ItemIsEnabled)
+        hover = clickable and bool(option.state & QStyle.State_MouseOver)
+        if bg is not None:
+            painter.setPen(QPen(fg.lighter(170)) if hover else Qt.NoPen)
+            painter.setBrush(bg.darker(104) if hover else bg)
+            painter.drawRoundedRect(box, self.RADIUS, self.RADIUS)
+        painter.setPen(fg)
+        painter.setFont(option.font)
+        painter.drawText(self._text_rect(rect), Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignVCenter,
+                         index.data(Qt.DisplayRole) or "")
+        painter.restore()
+
+    def sizeHint(self, option, index) -> QSize:
+        view = self.parent()
+        width = view.viewport().width() if view is not None else option.rect.width()
+        width = max(width, 120)
+        fm = QFontMetrics(option.font)
+        inner = QRect(0, 0, width - 2 * self.PAD_X, 10_000)
+        h = fm.boundingRect(inner, Qt.TextWordWrap, index.data(Qt.DisplayRole) or "").height()
+        return QSize(width, h + 2 * self.PAD_Y + self.GAP)
+
+
 class CheckPanel(QFrame):
     pickSpec = Signal(str)
     addSuggest = Signal(str, float)
@@ -390,13 +431,22 @@ class CheckPanel(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setFrameShape(QFrame.Box); self.setLineWidth(2)
+        # 바탕·글자색을 고정한다 — 다크 모드에서도 점검 항목의 진한 글자가 보이도록
+        self.setObjectName("CheckPanel")
+        self.setStyleSheet("#CheckPanel { background: #FFFFFF; } #CheckPanel QLabel { color: #1F2533; }")
         v = QVBoxLayout(self); v.setContentsMargins(10, 8, 10, 8); v.setSpacing(4)
         self.title = QLabel("생성 전 점검"); f = self.title.font(); f.setBold(True); f.setPointSize(11)
         self.title.setFont(f)
         v.addWidget(self.title)
         self.list = QListWidget(); self.list.setWordWrap(True)
-        self.list.setStyleSheet("QListWidget { border: none; background: transparent; }"
-                                "QListWidget::item { padding: 5px 6px; margin-bottom: 3px; border-radius: 4px; }")
+        self.list.setStyleSheet("QListWidget { border: none; background: #FFFFFF; }")
+        # 선택 상태를 만들지 않는다(누르면 이동·담기만) — 선택 색은 Windows 테마가 칠한다
+        self.list.setSelectionMode(QAbstractItemView.NoSelection)
+        self.list.setFocusPolicy(Qt.NoFocus)
+        self.list.setMouseTracking(True)                   # 마우스를 올린 항목 표시
+        self.list.setResizeMode(QListView.Adjust)          # 폭이 바뀌면 줄바꿈 높이를 다시 잰다
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.list.setItemDelegate(_CheckItemDelegate(self.list))
         self.list.itemClicked.connect(self._on_click)
         v.addWidget(self.list, 1)
         tip = QLabel("항목을 누르면 해당 품목으로 이동하거나 담습니다")

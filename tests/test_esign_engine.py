@@ -191,3 +191,144 @@ def test_stale_temp_cleanup_only_touches_own_files(tmp_path):
     (tmp_path / "견적.xlsx").write_bytes(b"x")
     assert eng.cleanup_stale_temp(str(tmp_path)) == 1
     assert sorted(os.listdir(tmp_path)) == ["견적.xlsx", "대외비_견적.pdf"]
+
+
+# ── 파일당 PDF 저장 한 번 (보안 프로그램의 랜섬웨어 오탐 방지) ─────────────
+@pytest.fixture(autouse=True)
+def _fresh_throttle():
+    eng._export_times.clear()
+    yield
+    eng._export_times.clear()
+
+
+class _Pages:
+    def __init__(self, n):
+        self.Count = n
+
+
+class _Setup2(_FakeSetup):
+    def __init__(self, pages, footer=""):
+        self.Pages = _Pages(pages)
+        self.CenterFooter = footer
+        self.FirstPageNumber = -4105                  # xlAutomatic
+
+
+class _Sheet2(_FakeSheet):
+    def __init__(self, name, pages, index, visible=True, footer=""):
+        super().__init__(name, visible)
+        self.PageSetup, self.Index, self._pages = _Setup2(pages, footer), index, pages
+        self.exports = 0
+
+    def ExportAsFixedFormat(self, kind, path):
+        self.exports += 1
+        with open(path, "wb") as f:
+            f.write(_pdf(self._pages, self.Name[:2]))
+
+
+class _Book2(_FakeBook):
+    """Excel 처럼: 통합문서 PDF 저장은 보이는 시트를 탭 순서로 이어 붙인다."""
+    def __init__(self, sheets, extra_pages=0):
+        super().__init__(sheets)
+        self.Sheets = self.Worksheets
+        self.exports, self.extra = 0, extra_pages
+
+    def ExportAsFixedFormat(self, kind, path):
+        assert kind == 0
+        self.exports += 1
+        doc = fitz.open()
+        for sh in sorted(self.Worksheets, key=lambda s: s.Index):
+            if sh.Visible == -1:
+                for i in range(sh._pages):
+                    doc.new_page().insert_text((72, 72), "%s p%d" % (sh.Index, i + 1))
+        for _ in range(self.extra):
+            doc.new_page()
+        doc.save(path)
+        doc.close()
+
+
+def _sheet_labels(sf):
+    doc = fitz.open(stream=sf.pdf, filetype="pdf")
+    try:
+        return [p.get_text().strip() for p in doc]
+    finally:
+        doc.close()
+
+
+def _book():
+    # 탭 순서: 품목(대상 아님) · 입고검수확인서 · 사양서 · 현업 사인용 사양서
+    return _Book2([_Sheet2("품목", 3, 1), _Sheet2("입고검수확인서", 1, 2),
+                   _Sheet2("사양서", 2, 3), _Sheet2("현업 사인용 사양서", 1, 4)])
+
+
+TARGETS = ["견적서 갑지", "사양서", "현업 사인용 사양서", "입고검수확인서"]
+
+
+def test_one_excel_export_per_workbook(tmp_path):
+    xlsx = tmp_path / "견적.xlsx"; xlsx.write_bytes(b"")
+    book = _book()
+    sf = eng.load_workbook_pdf(_FakeExcel(book), str(xlsx), TARGETS)
+    assert sf.error == ""
+    assert book.exports == 1 and all(s.exports == 0 for s in book.Worksheets)   # Excel PDF 저장은 한 번뿐
+    # 시트는 대상 순서대로, 쪽은 각 시트의 것으로 정확히 나뉜다
+    assert [p.sheet for p in sf.pages] == ["사양서", "사양서", "현업 사인용 사양서", "입고검수확인서"]
+    assert _sheet_labels(sf) == ["3 p1", "3 p2", "4 p1", "2 p1"]
+    assert [p.pages_in_sheet for p in sf.pages] == [2, 2, 1, 1]
+    assert book.Worksheets("품목").Visible == 0                  # 대상이 아닌 시트는 (메모리에서만) 숨겼다
+    assert book.closed is False                                 # 저장하지 않고 닫는다
+    assert os.listdir(tmp_path) == ["견적.xlsx"]                 # 임시 PDF 는 남지 않는다
+
+
+def test_total_page_count_in_footer_falls_back_to_per_sheet(tmp_path):
+    """바닥글에 전체 쪽수(&N)가 있으면 한 번에 저장할 때 숫자가 달라지므로 시트별로 저장한다."""
+    xlsx = tmp_path / "견적.xlsx"; xlsx.write_bytes(b"")
+    book = _book()
+    book.Worksheets("사양서").PageSetup.CenterFooter = "&P / &N"
+    sf = eng.load_workbook_pdf(_FakeExcel(book), str(xlsx), TARGETS)
+    assert book.exports == 0 and sum(s.exports for s in book.Worksheets) == 3
+    assert [p.sheet for p in sf.pages] == ["사양서", "사양서", "현업 사인용 사양서", "입고검수확인서"]
+    assert os.listdir(tmp_path) == ["견적.xlsx"]
+
+
+def test_page_count_mismatch_falls_back_to_per_sheet(tmp_path):
+    xlsx = tmp_path / "견적.xlsx"; xlsx.write_bytes(b"")
+    book = _Book2(_book().Worksheets, extra_pages=1)              # 예상과 다른 쪽수가 나온다
+    sf = eng.load_workbook_pdf(_FakeExcel(book), str(xlsx), TARGETS)
+    assert book.exports == 1 and sum(s.exports for s in book.Worksheets) == 3
+    assert [p.sheet for p in sf.pages] == ["사양서", "사양서", "현업 사인용 사양서", "입고검수확인서"]
+    assert os.listdir(tmp_path) == ["견적.xlsx"]
+
+
+def test_page_numbers_restart_on_each_sheet(tmp_path):
+    xlsx = tmp_path / "견적.xlsx"; xlsx.write_bytes(b"")
+    book = _book()
+    eng.load_workbook_pdf(_FakeExcel(book), str(xlsx), TARGETS)
+    for name in ("사양서", "현업 사인용 사양서", "입고검수확인서"):
+        assert book.Worksheets(name).PageSetup.FirstPageNumber == 1
+
+
+def test_excel_exports_are_capped_per_minute(monkeypatch):
+    clock = {"t": 1000.0}
+    waits = []
+    monkeypatch.setattr(eng.time, "monotonic", lambda: clock["t"])
+
+    def fake_sleep(sec):
+        clock["t"] += sec
+    monkeypatch.setattr(eng.time, "sleep", fake_sleep)
+    monkeypatch.setattr(eng, "MAX_EXPORTS_PER_MIN", 3)
+    stamps = []
+    for _ in range(7):
+        eng._throttle(wait_cb=waits.append)
+        stamps.append(clock["t"])
+        clock["t"] += 1.0                                     # 저장 한 번에 1초
+    # 어느 60초 구간에도 3번을 넘지 않는다
+    assert all(sum(1 for t in stamps if a <= t < a + 60) <= 3 for a in stamps)
+    assert waits and stamps[3] >= stamps[0] + 60
+
+
+def test_cancel_stops_waiting(monkeypatch):
+    monkeypatch.setattr(eng, "MAX_EXPORTS_PER_MIN", 1)
+    eng._throttle()
+    slept = []
+    monkeypatch.setattr(eng.time, "sleep", slept.append)
+    eng._throttle(should_cancel=lambda: True)
+    assert slept == []

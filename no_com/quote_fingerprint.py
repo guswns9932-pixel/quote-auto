@@ -18,6 +18,8 @@ import zipfile
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
+from core import comm_module_text
+
 PROP_NAME = "LOT_quote_content"
 
 # 의뢰 행에서 견적서 내용에 들어가는 칸 (row_idx 같은 위치 정보는 빼고)
@@ -47,6 +49,8 @@ def make(qtype: str, rd: Dict[str, Any], items: List[Dict[str, Any]], state) -> 
             "investor": _plain(state.investor_name), "warranty": _plain(state.warranty_years),
             "equip_qty": _plain(state.equip_qty), "actual_line": _plain(state.actual_line),
             "exh_size": _plain(state.exh_size),
+            # 통신모듈은 고른 경우에만 넣는다 — 안 고른 견적서의 지문이 예전과 같게
+            **({"comm": _comm} if (_comm := comm_module_text(getattr(state, "comm_modules", None))) else {}),
             "cn": _plain(state.cn_info or {}) if qtype == "중국" else {},
             "us": _plain(state.us_info or {}) if qtype == "미국" else {},
         },

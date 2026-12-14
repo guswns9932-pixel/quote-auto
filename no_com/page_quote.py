@@ -838,6 +838,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._req_of_path         : Dict[str, int]          = {}      # 만든 견적서 → 그 의뢰행 (삭제하면 완료 표시를 지운다)
         self._items_from_row      : Optional[int]           = None    # 품목을 불러온(더블클릭한) 의뢰행
         self._pending_req_indices : List[int]               = []      # 현재 생성 중인 의뢰행 인덱스
+        self._uncheck_done = False                                     # 일괄 생성이면 만든 행의 체크를 푼다
 
         self._filter_timer  : QTimer                          = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -1205,7 +1206,109 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             review.checks.extend(
                 quote_review.Check(quote_review.YELLOW, f"{name} 미입력 — 견적서에 '입력필요'로 나갑니다 (옵션)")
                 for name in self._missing_dom_options())
+        review.checks.extend(self._batch_checks())
         return review
+
+    # ── 일괄 생성: 체크한 행끼리 Q-Code·수량이 같은지 ──────────────
+    _BATCH_TAG = "일괄 생성"
+
+    def _req_qcode(self, idx: int) -> str:
+        return s(self.state.request_rows[idx].get("F"))
+
+    def _req_ch(self, idx: int) -> float:
+        return to_float(self.state.request_rows[idx].get("H"))
+
+    def _batch_mismatch(self) -> Optional[Tuple[int, List[int], List[int], List[int]]]:
+        """국내 일괄 생성(2행 이상 체크)에서 담은 품목의 기준 행과 Q-Code·수량을 대조한다.
+        반환: (기준 행, 같은 행, Q-Code 다른 행, 수량만 다른 행). 일괄 생성이 아니면 None.
+        기준 행 = 품목을 불러온 행, 없으면 체크한 첫 행. Q-Code 가 빈 행은 다르다고 본다."""
+        if (self.state.quote_type or "국내") != "국내":
+            return None
+        n = len(self.state.request_rows)
+        targets = [i for i in self._checked_req_rows() if i < n]
+        if len(targets) < 2:
+            return None
+        src = self._items_from_row
+        base = src if (src is not None and 0 <= src < n and self._snapshot_items()) else targets[0]
+        bq, bh = self._req_qcode(base), self._req_ch(base)
+        same, qdiff, hdiff = [], [], []
+        for i in targets:
+            q = self._req_qcode(i)
+            if not q or q != bq:
+                qdiff.append(i)
+            elif self._req_ch(i) != bh:
+                hdiff.append(i)
+            else:
+                same.append(i)
+        return base, same, qdiff, hdiff
+
+    def _batch_base_text(self, base: int) -> str:
+        how = "에서 불러옴" if base == self._items_from_row else " 기준"
+        return (f"{self._req_qcode(base) or '(Q-Code 없음)'} · {fmt_qty(self._req_ch(base))}CH "
+                f"({self._req_name(base)}{how})")
+
+    def _batch_checks(self) -> List[quote_review.Check]:
+        mm = self._batch_mismatch()
+        if not mm:
+            return []
+        base, _same, qdiff, hdiff = mm
+        out = []
+        if qdiff:
+            rows = ", ".join(f"{self._req_name(i)}({self._req_qcode(i) or '없음'})" for i in qdiff)
+            out.append(quote_review.Check(quote_review.RED, f"{self._BATCH_TAG}: Q-Code 가 다른 행 — {rows} "
+                                          f"/ 품목 기준 {self._batch_base_text(base)}"))
+        if hdiff:
+            rows = ", ".join(f"{self._req_name(i)}({fmt_qty(self._req_ch(i))}CH)" for i in hdiff)
+            out.append(quote_review.Check(quote_review.RED, f"{self._BATCH_TAG}: 수량이 다른 행 — {rows} "
+                                          f"/ 품목 기준 {self._batch_base_text(base)}"))
+        return out
+
+    def _confirm_batch_rows(self) -> Optional[List[int]]:
+        """일괄 생성할 행. Q-Code·수량이 다른 행이 있으면 묻는다.
+        반환: 만들 행 목록 / 일괄 생성이 아니면 [] / 취소면 None.
+        Q-Code 가 다르면 PUMP 와 모델명이 서로 다른 견적서가 나가므로 그대로 만들 수 없다.
+        수량만 다르면 CH당 단가가 틀어지지만 [그대로 생성] 을 고를 수 있다."""
+        mm = self._batch_mismatch()
+        if not mm:
+            return []
+        base, same, qdiff, hdiff = mm
+        if not qdiff and not hdiff:
+            return same
+        lines = [f"품목 기준: {self._batch_base_text(base)}"]
+        if same:
+            lines.append("  ✔ 같음: " + ", ".join(self._req_name(i) for i in same))
+        if qdiff:
+            lines.append("  ✖ Q-Code 다름: " + ", ".join(
+                f"{self._req_name(i)} ({self._req_qcode(i) or 'Q-Code 없음'})" for i in qdiff))
+        if hdiff:
+            lines.append("  ✖ 수량 다름: " + ", ".join(
+                f"{self._req_name(i)} ({fmt_qty(self._req_ch(i))}CH)" for i in hdiff))
+        notes = []
+        if qdiff:
+            notes.append("Q-Code 가 다른 행은 담은 PUMP 와 견적서의 모델명이 달라져 만들 수 없습니다.")
+        if hdiff:
+            notes.append("수량이 다른 행은 담은 품목 금액을 그 행의 수량으로 나눠 CH당 단가가 달라집니다.")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("일괄 생성 확인")
+        n = len(same) + len(qdiff) + len(hdiff)
+        box.setText(f"체크한 {n}건 중 Q-Code 나 수량이 다른 행이 있습니다.\n\n" + "\n".join(lines)
+                    + "\n\n" + "\n".join(notes))
+        btn_same = box.addButton(f"같은 것만 생성 ({len(same)}건)", QMessageBox.AcceptRole) if same else None
+        btn_asis = None
+        if hdiff:
+            label = "그대로 생성" if not qdiff else "수량 다른 행 포함 생성"
+            btn_asis = box.addButton(f"{label} ({len(same) + len(hdiff)}건)", QMessageBox.YesRole)
+        box.addButton("취소", QMessageBox.RejectRole)
+        if btn_same:
+            box.setDefaultButton(btn_same)
+        box.exec()
+        clicked = box.clickedButton()
+        if btn_same is not None and clicked is btn_same:
+            return same
+        if btn_asis is not None and clicked is btn_asis:
+            return sorted(same + hdiff)
+        return None
 
     def _missing_dom_options(self) -> List[str]:
         """국내 견적서에 꼭 넣어야 하는데 비어 있는 옵션. 비우면 양식의 '입력필요' 가 그대로 나간다."""
@@ -1757,6 +1860,12 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         elif n == total: self.chk_req_all.setCheckState(Qt.Checked)
         else:            self.chk_req_all.setCheckState(Qt.PartiallyChecked)
         self.chk_req_all.blockSignals(False); self._update_quote_info()
+        self._schedule_review()             # 일괄 생성 Q-Code·수량 점검
+
+    def _set_req_checked(self, row: int, on: bool) -> None:
+        cb = get_checkbox_from_cell(self.req_table.cellWidget(row, 0))
+        if cb and cb.isChecked() != on:
+            cb.setChecked(on)
 
     def _on_req_select_all(self, checked: bool) -> None:
         for r in range(self.req_table.rowCount()):
@@ -2310,23 +2419,26 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             if not self.state.us_info.get("tool"): return
         if not self._confirm_target_row(qtype):
             return
+        batch = self._confirm_batch_rows()
+        if batch is None:
+            return
         if qtype == "국내" and not self._confirm_dom_options():
             return
         # 생성 전 점검 — 판단이 필요한 항목이 남아 있으면 한 번 더 묻는다
         review = self._make_review()
-        if review.red:
-            lines = "\n".join("  • " + c.text for c in review.red[:10])
-            more = f"\n  … 외 {len(review.red) - 10}건" if len(review.red) > 10 else ""
+        red = [c for c in review.red if not c.text.startswith(self._BATCH_TAG)]   # 위에서 이미 물었다
+        if red:
+            lines = "\n".join("  • " + c.text for c in red[:10])
+            more = f"\n  … 외 {len(red) - 10}건" if len(red) > 10 else ""
             if QMessageBox.question(
                     self, "생성 전 확인",
-                    f"판단이 필요한 항목이 {len(review.red)}건 있습니다.\n\n{lines}{more}\n\n그래도 생성할까요?"
+                    f"판단이 필요한 항목이 {len(red)}건 있습니다.\n\n{lines}{more}\n\n그래도 생성할까요?"
             ) != QMessageBox.Yes:
                 return
-        checked = self._checked_req_rows()
-        if qtype == "국내" and self.state.request_rows and len(checked) >= 2:
-            valid = [i for i in checked if i < len(self.state.request_rows)]
-            rds = [self.state.request_rows[i] for i in valid]
-            self._pending_req_indices = valid
+        self._uncheck_done = bool(batch)
+        if batch:
+            rds = [self.state.request_rows[i] for i in batch]
+            self._pending_req_indices = list(batch)
         else:
             idx = self._pick_rd_index()
             rds = [self.state.request_rows[idx]] if (idx >= 0 and self.state.request_rows) else [{}]
@@ -2364,6 +2476,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                     self._done_req_indices.add(idx)
                     self._req_of_path[os.path.normpath(path)] = idx
                     self._mark_req_done(idx)
+                    if self._uncheck_done:
+                        self._set_req_checked(idx, False)   # 일괄로 만든 행은 체크 해제 — 남은 행만 이어서
             else:
                 failures.append((s(rd.get("Z")) or f"{i + 1}번째 행", err))
         ok = len(result) - len(failures)

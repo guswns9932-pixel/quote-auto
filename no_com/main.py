@@ -258,6 +258,12 @@ WHATS_NEW = [
         "title": "견적서 LIST에 PUMP 표시",
         "desc": "견적서 LIST에서 PUMP 모델과 만든 시각을 보고 PUMP로 찾을 수 있습니다.",
     },
+    {
+        "id": "2026-12-14-batch-qcode-check",
+        "app": "quote",
+        "title": "일괄 생성 Q-Code 확인",
+        "desc": "여러 건을 한 번에 만들 때 Q-Code·수량이 다른 행을 미리 알려줍니다.",
+    },
 ]
 
 

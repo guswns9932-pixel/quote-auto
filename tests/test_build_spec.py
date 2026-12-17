@@ -312,3 +312,52 @@ def test_app_main_picks_the_app_from_the_argument(monkeypatch):
         app_main.main()
         assert started[-1] == want
     assert fake_launcher.ALL_IN_ONE is True          # 런처로 뜰 때는 합본 exe 임을 알려 둔다
+
+
+# ── exe 파일 속성의 버전 ─────────────────────────────────────────
+def test_version_comes_from_app_settings():
+    import app_settings
+    assert build_onedir.app_version() == (app_settings.APP_TITLE, app_settings.APP_VERSION)
+
+
+def test_version_info_text_is_a_valid_pyinstaller_version_file():
+    text = build_onedir.version_info_text("견적업무 자동화", "1.1")
+    # PyInstaller 가 eval 하는 형식 — 같은 이름의 가짜로 읽어 값을 확인한다
+    seen = {}
+    names = ("VSVersionInfo", "FixedFileInfo", "StringFileInfo", "StringTable", "VarFileInfo", "VarStruct")
+    g = {n: (lambda n: lambda *a, **k: seen.setdefault(n, []).append((a, k)) or (n, a, k))(n) for n in names}
+    g["StringStruct"] = lambda k, v: (k, v)
+    eval(text, g)
+    ffi = seen["FixedFileInfo"][0][1]
+    assert ffi["filevers"] == ffi["prodvers"] == (1, 1, 0, 0)
+    strings = dict(seen["StringTable"][0][0][1])
+    assert strings["FileVersion"] == strings["ProductVersion"] == "1.1"
+    assert strings["ProductName"] == "견적업무 자동화"
+
+
+def test_spec_passes_version_file_to_every_exe():
+    calls = []
+
+    def fake(kind):
+        def f(*a, **k):
+            r = _Rec(kind, a, k)
+            calls.append(r)
+            return r
+        return f
+    hooks = types.ModuleType("PyInstaller.utils.hooks")
+    hooks.collect_all = lambda name: ([], [], [])
+    saved = {k: sys.modules.get(k) for k in ("PyInstaller", "PyInstaller.utils", "PyInstaller.utils.hooks")}
+    sys.modules["PyInstaller"] = types.ModuleType("PyInstaller")
+    sys.modules["PyInstaller.utils"] = types.ModuleType("PyInstaller.utils")
+    sys.modules["PyInstaller.utils.hooks"] = hooks
+    try:
+        g = {k: fake(k) for k in ("Analysis", "PYZ", "EXE", "COLLECT")}
+        exec(compile(build_onedir._make_spec("견적자동화", "", "split", r"C:\v.txt"), "<spec>", "exec"), g)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    exes = [c for c in calls if c.kind == "EXE"]
+    assert len(exes) == 3 and all(c.kw["version"] == r"C:\v.txt" for c in exes)

@@ -30,9 +30,11 @@ Python 미설치 환경에서도 동작 (Python 인터프리터 포함).
 """
 
 import math
+import re
 import os
 import sys
 import subprocess
+from typing import Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP_KEYS = ("launcher", "quote", "esign")
@@ -99,6 +101,7 @@ HERE = Path(r"@HERE@")
 APP_NAME = "@APP_NAME@"
 ONLY = "@ONLY@"     # '' = exe 하나에 전부(기본), 'split' = 한 폴더에 exe 3개, 앱 이름 = 그 앱만.
 ICON = r"@ICON@" or None
+VERSION_FILE = r"@VERSION_FILE@" or None   # exe 의 파일 속성(자세히 → 파일 버전·제품 버전)
 
 # 앱마다 별도 exe 를 만들되 한 폴더(onedir)에 모은다. 앱별로 필요한 의존성만
 # 실어서 런처·Tk 앱이 PySide6/fitz/selenium 등을 로드하지 않게 한다.
@@ -268,6 +271,7 @@ for _p in _PROFILES:
         upx=False,         # UPX 압축 비활성화: AV 오탐·시스템 동결 방지
         console=False,
         icon=ICON,
+        version=VERSION_FILE,
     )
     _exes.append(_exe)
     _collect_args += [_exe, _a.binaries, _a.datas]
@@ -282,13 +286,46 @@ coll = COLLECT(
 '''
 
 
-def _make_spec(app_name: str, icon: str, only: str = "") -> str:
+def _make_spec(app_name: str, icon: str, only: str = "", version_file: str = "") -> str:
     """PyInstaller spec 을 만든다. only: '' = exe 하나에 전부, 'split' = exe 3개, 앱 이름 = 그 앱만."""
     return (_SPEC_TEMPLATE
             .replace("@HERE@", HERE)
             .replace("@APP_NAME@", app_name)
             .replace("@ICON@", icon)
-            .replace("@ONLY@", only))
+            .replace("@ONLY@", only)
+            .replace("@VERSION_FILE@", version_file))
+
+
+def app_version() -> Tuple[str, str]:
+    """(프로그램 이름, 버전) — app_settings.py 의 APP_TITLE·APP_VERSION 을 그대로 읽는다.
+    빌드 스크립트가 PySide6 를 불러오지 않도록 import 하지 않고 글자로 읽는다."""
+    with open(os.path.join(HERE, "app_settings.py"), encoding="utf-8") as f:
+        text = f.read()
+    title = re.search(r'^APP_TITLE\s*=\s*"([^"]+)"', text, re.M).group(1)
+    version = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', text, re.M).group(1)
+    return title, version
+
+
+def version_info_text(title: str, version: str, exe_name: str = "") -> str:
+    """PyInstaller 버전 정보 파일 내용. 윈도우 파일 속성에 '파일 버전 1.1.0.0' 등으로 보인다."""
+    nums = [int(n) for n in re.findall(r"\d+", version)][:4]
+    nums += [0] * (4 - len(nums))
+    vt = tuple(nums)
+    strings = [("FileDescription", title), ("FileVersion", version), ("ProductName", title),
+               ("ProductVersion", version)]
+    if exe_name:
+        strings.append(("OriginalFilename", exe_name + ".exe"))
+    table = ",\n          ".join(f"StringStruct({k!r}, {v!r})" for k, v in strings)
+    return (
+        "VSVersionInfo(\n"
+        f"  ffi=FixedFileInfo(filevers={vt}, prodvers={vt}, mask=0x3f, flags=0x0,\n"
+        "                    OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),\n"
+        "  kids=[\n"
+        "    StringFileInfo([StringTable('041204B0', [\n"
+        f"          {table}])]),\n"
+        "    VarFileInfo([VarStruct('Translation', [0x0412, 1200])])\n"
+        "  ]\n"
+        ")\n")
 
 
 def output_names(app_name: str, only: str = ""):
@@ -419,8 +456,12 @@ def main():
     dist_dir  = os.path.join(HERE, "dist")
     work_dir  = os.path.join(HERE, "build")
 
+    title, version = app_version()
+    version_path = os.path.join(HERE, f"_build_{app_name}_version.txt")
+    with open(version_path, "w", encoding="utf-8") as f:
+        f.write(version_info_text(title, version))
     with open(spec_path, "w", encoding="utf-8") as f:
-        f.write(_make_spec(app_name, icon, only))
+        f.write(_make_spec(app_name, icon, only, version_path))
     out_name, exe_names = output_names(app_name, only)
 
     log_path = os.path.join(HERE, f"_build_{app_name}.log")
@@ -434,7 +475,7 @@ def main():
     ]
 
     print(f"\n{'='*54}")
-    print(f"  앱 이름 : {app_name}")
+    print(f"  앱 이름 : {app_name}  (ver.{version})")
     print(f"  아이콘  : {icon or '없음'}")
     print(f"  대상    : {'exe 하나에 전부 (런처 + 앱 2개)' if not only else '한 폴더에 exe 3개' if only == 'split' else only}")
     print(f"  출력    : {os.path.join(dist_dir, out_name)}/")
@@ -461,10 +502,11 @@ def main():
     except Exception as e:
         print(f"\n빌드 실행 오류: {e}")
 
-    try:
-        os.remove(spec_path)
-    except OSError:
-        pass
+    for tmp in (spec_path, version_path):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
     if returncode == 0:
         out_dir = os.path.join(dist_dir, out_name)

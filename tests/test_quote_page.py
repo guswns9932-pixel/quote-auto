@@ -163,7 +163,7 @@ def test_layout_b_request_list_picker_window_and_notices(page, quote_template):
 
     # 목록에는 호기·수량만 보이고, 나머지는 툴팁에 전부 있다
     visible = [c for c in range(page.req_table.columnCount()) if not page.req_table.isColumnHidden(c)]
-    assert visible == [0, 1, 3]
+    assert visible == [0, 1, 3, 8]                      # 8 = 묶음
     tip = page.req_table.item(0, 1).toolTip()
     for part in ("설비호기: H001", "투자정보: EQ_XD1200", "수량: 3", "Rack: 3CH", "Maker: MAKER",
                  "설비: MODEL", "5D: 5D-NAME", "PR: PR1", "라인: L1_ETCH"):

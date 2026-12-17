@@ -12,7 +12,7 @@ import traceback
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QDate, QEvent, QPoint, QStringListModel, QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QDate, QEvent, QItemSelectionModel, QPoint, QStringListModel, QThread, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog,
@@ -978,6 +978,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.check_panel = CheckPanel()
         self.check_panel.pickSpec.connect(self._select_step5_spec)
         self.check_panel.addSuggest.connect(self._add_suggested)
+        self.check_panel.runAction.connect(self._run_check_action)
         rv_l.addWidget(self.amount_panel)
         rv_l.addWidget(self.check_panel, 1)
         self.side_tabs.addTab(review_tab, "금액·점검")
@@ -1028,7 +1029,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         for key, name, attr in self._SHORTCUTS:
             btn = getattr(self, attr)
             sc = QShortcut(QKeySequence(key), self)
-            sc.setContext(Qt.WidgetWithChildrenShortcut)    # 이 화면 안에서만
+            # 창 전체에서 — 화면 안에만 두면 포커스가 화면 밖(툴바 초기화 버튼 등)에 있을 때 먹지 않는다
+            sc.setContext(Qt.WindowShortcut)
             sc.activated.connect(btn.click)                 # 꺼진 버튼은 click() 해도 아무 일 없다
             self._shortcuts.append(sc)
             tip = btn.toolTip()
@@ -1241,7 +1243,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         review.checks.extend(quote_review.Check(quote_review.INFO, n) for n in self._notices)
         if any(sl.specs for sl in review.flow + review.base + review.others):   # 품목을 담기 시작했을 때만
             review.checks.extend(
-                quote_review.Check(quote_review.YELLOW, f"{name} 미입력 — 견적서에 '입력필요'로 나갑니다 (옵션)")
+                quote_review.Check(quote_review.YELLOW, f"{name} 미입력 — 견적서에 '입력필요'로 나갑니다 (옵션)",
+                                   action=f"opt:{name}")
                 for name in self._missing_dom_options())
         review.checks.extend(self._batch_checks())
         return review
@@ -1293,11 +1296,13 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         if qdiff:
             rows = ", ".join(f"{self._req_name(i)}({self._req_qcode(i) or '없음'})" for i in qdiff)
             out.append(quote_review.Check(quote_review.RED, f"{self._BATCH_TAG}: Q-Code 가 다른 행 — {rows} "
-                                          f"/ 품목 기준 {self._batch_base_text(base)}"))
+                                          f"/ 품목 기준 {self._batch_base_text(base)}",
+                                          action="req:" + ",".join(map(str, qdiff))))
         if hdiff:
             rows = ", ".join(f"{self._req_name(i)}({fmt_qty(self._req_ch(i))}CH)" for i in hdiff)
             out.append(quote_review.Check(quote_review.RED, f"{self._BATCH_TAG}: 수량이 다른 행 — {rows} "
-                                          f"/ 품목 기준 {self._batch_base_text(base)}"))
+                                          f"/ 품목 기준 {self._batch_base_text(base)}",
+                                          action="req:" + ",".join(map(str, hdiff))))
         return out
 
     def _confirm_batch_rows(self) -> Optional[List[int]]:
@@ -1424,6 +1429,45 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                 self.step5_table.scrollToItem(it)
                 self.step5_table.setFocus()
                 return
+
+    _OPTION_INPUTS = {"설비수량": "_change_equip_qty", "실반입라인": "_change_actual_line"}
+
+    def _run_check_action(self, action: str) -> None:
+        """생성 전 점검 항목을 눌렀을 때: 옵션 입력창을 열거나 고칠 곳으로 이동한다."""
+        kind, _, arg = action.partition(":")
+        if kind == "opt":
+            fn = self._OPTION_INPUTS.get(arg)
+            if fn:
+                getattr(self, fn)()
+        elif kind == "req":
+            self._show_req_rows([int(x) for x in arg.split(",") if x.strip().isdigit()])
+        elif kind == "pump":
+            self.ed_filter.setFocus(); self.ed_filter.selectAll()
+            self._log("PUMP 없음: 품목 목록에서 PUMP 를 찾아 담거나, "
+                      "견적 품목 표의 구분 칸을 더블클릭해 PUMP 로 바꾸세요")
+        elif kind == "step5":
+            last = max((r for r in range(self.step5_table.rowCount()) if self._is_item(r)), default=-1)
+            if last >= 0:
+                self.step5_table.selectRow(last)
+                self.step5_table.scrollToItem(self.step5_table.item(last, 2) or self.step5_table.item(last, 1))
+            self.step5_table.setFocus()
+
+    def _show_req_rows(self, rows: List[int]) -> None:
+        """의뢰 목록에서 그 행들을 선택해 보여준다. 현재 행은 바꾸지 않는다(점검 기준이 바뀌지 않게)."""
+        sel = self.req_table.selectionModel()
+        sel.clearSelection()
+        first = None
+        for idx in rows:
+            trow = self._table_row_of(idx)
+            if trow < 0:
+                continue
+            sel.select(self.req_table.model().index(trow, 1),
+                       QItemSelectionModel.Select | QItemSelectionModel.Rows)
+            if first is None:
+                first = trow
+        if first is not None:
+            self.req_table.scrollTo(self.req_table.model().index(first, 1))
+            self.req_table.setFocus()
 
     def _add_suggested(self, spec: str, qty: float) -> None:
         """코드매핑이 제안했지만 담기지 않은 품목을 담는다."""

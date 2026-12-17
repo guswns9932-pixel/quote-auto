@@ -80,6 +80,9 @@ class _PageWindow(QMainWindow):
             QPushButton:pressed{ background-color: #B71C1C; }
         """)
         reset_btn.clicked.connect(self._reset)
+        # 키보드 포커스를 받지 않는다 — 창을 열자마자 포커스가 여기 가 있으면
+        # 단축키가 화면에 닿지 않고, Space·Enter 한 번에 초기화될 수 있다
+        reset_btn.setFocusPolicy(Qt.NoFocus)
         tb.addWidget(reset_btn)
 
         # ── 페이지 위젯 ───────────────────────────────

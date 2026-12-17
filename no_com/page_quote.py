@@ -12,8 +12,8 @@ import traceback
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QDate, QEvent, QPoint, QStringListModel, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPen, QPixmap, QShortcut
+from PySide6.QtCore import Qt, QDate, QEvent, QItemSelectionModel, QPoint, QStringListModel, QThread, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog,
@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QHeaderView, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox,
     QProgressDialog, QPushButton, QSizePolicy, QSpinBox, QSplitter, QStyle,
-    QStyledItemDelegate, QStyleOptionViewItem, QTabWidget,
+    QStyledItemDelegate, QStyleOptionViewItem, QTabBar, QTabWidget,
     QTableWidget, QTableWidgetItem, QTextEdit, QToolTip,
     QVBoxLayout, QWidget,
 )
@@ -801,23 +801,36 @@ class _ReqRowDelegate(QStyledItemDelegate):
     대신 선택된 행에는 위아래로 진한 선을 그어 지금 고른 행임을 알린다."""
 
     DONE_ROLE = Qt.UserRole + 7
+    GROUP_START_ROLE = Qt.UserRole + 8      # 묶음 탭에서 묶음이 시작되는 행 — 위에 구분선
+    GROUP_COLOR_ROLE = Qt.UserRole + 9      # 묶음 칸의 바탕색
     DONE_COLOR = QColor(160, 220, 160)
 
     def paint(self, painter, option, index) -> None:
-        if not index.data(self.DONE_ROLE):
+        group_color = index.data(self.GROUP_COLOR_ROLE)
+        fill = QColor(group_color) if group_color else (
+            self.DONE_COLOR if index.data(self.DONE_ROLE) else None)
+        if fill is None:
             super().paint(painter, option, index)
-            return
-        opt = QStyleOptionViewItem(option)
-        selected = bool(opt.state & QStyle.State_Selected)
-        opt.state &= ~(QStyle.State_Selected | QStyle.State_MouseOver)
-        painter.fillRect(opt.rect, self.DONE_COLOR)
-        super().paint(painter, opt, index)
-        if selected:
+        else:
+            # 색을 직접 칠한다 — 테마의 선택 색이 덮으면 완료·묶음 표시가 눌러 보는 순간 안 보인다
+            opt = QStyleOptionViewItem(option)
+            selected = bool(opt.state & QStyle.State_Selected)
+            opt.state &= ~(QStyle.State_Selected | QStyle.State_MouseOver)
+            painter.fillRect(opt.rect, fill)
+            opt.palette.setColor(QPalette.Text, QColor("#1F2533"))
+            super().paint(painter, opt, index)
+            if selected:
+                painter.save()
+                painter.setPen(QPen(QColor("#1F3864"), 2))
+                r = opt.rect
+                painter.drawLine(r.left(), r.top() + 1, r.right(), r.top() + 1)
+                painter.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+                painter.restore()
+        if index.data(self.GROUP_START_ROLE):
             painter.save()
-            painter.setPen(QPen(QColor("#1F3864"), 2))
-            r = opt.rect
-            painter.drawLine(r.left(), r.top() + 1, r.right(), r.top() + 1)
-            painter.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+            painter.setPen(QPen(QColor("#8A93A3"), 1))
+            r = option.rect
+            painter.drawLine(r.left(), r.top(), r.right(), r.top())
             painter.restore()
 
 
@@ -837,6 +850,14 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._done_req_indices    : set                     = set()   # 견적 완료된 의뢰행 인덱스
         self._req_of_path         : Dict[str, int]          = {}      # 만든 견적서 → 그 의뢰행 (삭제하면 완료 표시를 지운다)
         self._items_from_row      : Optional[int]           = None    # 품목을 불러온(더블클릭한) 의뢰행
+        # 의뢰 목록: 표의 줄 순서는 탭(업로드/묶음)에 따라 바뀐다. 상태는 모두 의뢰행 번호로 기억하고
+        # 표와 주고받을 때만 _req_order(줄 → 의뢰행) / _req_row_of(의뢰행 → 줄)로 바꾼다.
+        self._req_rows            : List[Dict[str, Any]]    = []
+        self._req_order           : List[int]               = []
+        self._req_row_of          : Dict[int, int]          = {}
+        self._req_groups          : List[List[int]]         = []      # 묶음별 의뢰행 (2건 이상만)
+        self._req_group_of        : Dict[int, int]          = {}      # 의뢰행 → 묶음 번호
+        self._req_grouped_view    : bool                    = False
         self._pending_req_indices : List[int]               = []      # 현재 생성 중인 의뢰행 인덱스
         self._uncheck_done = False                                     # 일괄 생성이면 만든 행의 체크를 푼다
 
@@ -957,6 +978,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.check_panel = CheckPanel()
         self.check_panel.pickSpec.connect(self._select_step5_spec)
         self.check_panel.addSuggest.connect(self._add_suggested)
+        self.check_panel.runAction.connect(self._run_check_action)
         rv_l.addWidget(self.amount_panel)
         rv_l.addWidget(self.check_panel, 1)
         self.side_tabs.addTab(review_tab, "금액·점검")
@@ -1007,7 +1029,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         for key, name, attr in self._SHORTCUTS:
             btn = getattr(self, attr)
             sc = QShortcut(QKeySequence(key), self)
-            sc.setContext(Qt.WidgetWithChildrenShortcut)    # 이 화면 안에서만
+            # 창 전체에서 — 화면 안에만 두면 포커스가 화면 밖(툴바 초기화 버튼 등)에 있을 때 먹지 않는다
+            sc.setContext(Qt.WindowShortcut)
             sc.activated.connect(btn.click)                 # 꺼진 버튼은 click() 해도 아무 일 없다
             self._shortcuts.append(sc)
             tip = btn.toolTip()
@@ -1124,6 +1147,9 @@ class QuoteBuilderPage(Step5Manager, QWidget):
 
     # ── 의뢰파일 패널 ─────────────────────────
     _REQ_HIDDEN_COLS = (2, 4, 5, 6, 7)      # 투자정보·Rack·Maker·설비·5D → 툴팁으로
+    _REQ_COL_GROUP = 8                      # 묶음 (A, B, …)
+    _GROUP_COLORS = ("#FFE0B2", "#C8E6FF", "#E1D5F5", "#FFD6E0", "#D4F0C0", "#FFF3B0", "#CDEFEF", "#E8DCC8")
+    _GROUP_FIELDS = (("F", "Q-Code"), ("N", "세부공정"), ("V", "5D"), ("X", "Maker"), ("Y", "설비"))
 
     def _build_req_panel(self) -> QFrame:
         frame = QFrame(); frame.setFrameShape(QFrame.Box); frame.setLineWidth(2)
@@ -1133,13 +1159,25 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         top = QHBoxLayout()
         self.chk_req_all = QCheckBox("전체선택"); self.chk_req_all.clicked.connect(self._on_req_select_all)
         top.addWidget(self.chk_req_all); top.addStretch(1); v.addLayout(top)
+        self.req_tabs = QTabBar()
+        self.req_tabs.addTab("업로드")
+        self.req_tabs.addTab("묶음")
+        self.req_tabs.setTabToolTip(0, "의뢰파일 순서 그대로")
+        self.req_tabs.setTabToolTip(1, "Q-Code·세부공정·5D·Maker·설비가 모두 같은 행끼리 모아 보기")
+        self.req_tabs.setTabEnabled(1, False)
+        self.req_tabs.setExpanding(False)
+        self.req_tabs.currentChanged.connect(self._on_req_tab_changed)
+        v.addWidget(self.req_tabs)
         self.req_table = _make_plain_table(
-            8, ["", "설비호기", "투자정보", "수량", "Rack", "Maker", "설비", "5D"])
+            9, ["", "설비호기", "투자정보", "수량", "Rack", "Maker", "설비", "5D", "묶음"])
         self.req_table.setColumnWidth(0, 36)
         _rh = self.req_table.horizontalHeader()
         _rh.setSectionResizeMode(0, QHeaderView.Fixed)
-        for _ci in range(1, 8):
+        for _ci in range(1, 9):
             _rh.setSectionResizeMode(_ci, QHeaderView.Interactive)
+        _rh.setSectionResizeMode(self._REQ_COL_GROUP, QHeaderView.Fixed)
+        self.req_table.setColumnWidth(self._REQ_COL_GROUP, 44)
+        self.req_table.cellClicked.connect(self._on_req_cell_clicked)
         self.req_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.req_table.cellDoubleClicked.connect(self._on_req_double_click)
         self.req_table.setItemDelegate(_ReqRowDelegate(self.req_table))
@@ -1152,7 +1190,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             self.req_table.setColumnHidden(_ci, True)
         _rh.setSectionResizeMode(1, QHeaderView.Stretch)
         v.addWidget(self.req_table, 1)
-        tip = QLabel("우클릭(또는 마우스를 올리면) 전체 정보가 보입니다.\n더블클릭하면 그 의뢰로 채워집니다.")
+        tip = QLabel("우클릭(또는 마우스를 올리면) 전체 정보가 보입니다.\n더블클릭하면 그 의뢰로 채워집니다. "
+                     "묶음 칸을 누르면 같은 묶음을 한 번에 체크합니다.")
         tip.setStyleSheet("color: #5C6475; font-size: 11px;"); tip.setWordWrap(True)
         v.addWidget(tip)
         return frame
@@ -1204,7 +1243,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         review.checks.extend(quote_review.Check(quote_review.INFO, n) for n in self._notices)
         if any(sl.specs for sl in review.flow + review.base + review.others):   # 품목을 담기 시작했을 때만
             review.checks.extend(
-                quote_review.Check(quote_review.YELLOW, f"{name} 미입력 — 견적서에 '입력필요'로 나갑니다 (옵션)")
+                quote_review.Check(quote_review.YELLOW, f"{name} 미입력 — 견적서에 '입력필요'로 나갑니다 (옵션)",
+                                   action=f"opt:{name}")
                 for name in self._missing_dom_options())
         review.checks.extend(self._batch_checks())
         return review
@@ -1256,11 +1296,13 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         if qdiff:
             rows = ", ".join(f"{self._req_name(i)}({self._req_qcode(i) or '없음'})" for i in qdiff)
             out.append(quote_review.Check(quote_review.RED, f"{self._BATCH_TAG}: Q-Code 가 다른 행 — {rows} "
-                                          f"/ 품목 기준 {self._batch_base_text(base)}"))
+                                          f"/ 품목 기준 {self._batch_base_text(base)}",
+                                          action="req:" + ",".join(map(str, qdiff))))
         if hdiff:
             rows = ", ".join(f"{self._req_name(i)}({fmt_qty(self._req_ch(i))}CH)" for i in hdiff)
             out.append(quote_review.Check(quote_review.RED, f"{self._BATCH_TAG}: 수량이 다른 행 — {rows} "
-                                          f"/ 품목 기준 {self._batch_base_text(base)}"))
+                                          f"/ 품목 기준 {self._batch_base_text(base)}",
+                                          action="req:" + ",".join(map(str, hdiff))))
         return out
 
     def _confirm_batch_rows(self) -> Optional[List[int]]:
@@ -1387,6 +1429,45 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                 self.step5_table.scrollToItem(it)
                 self.step5_table.setFocus()
                 return
+
+    _OPTION_INPUTS = {"설비수량": "_change_equip_qty", "실반입라인": "_change_actual_line"}
+
+    def _run_check_action(self, action: str) -> None:
+        """생성 전 점검 항목을 눌렀을 때: 옵션 입력창을 열거나 고칠 곳으로 이동한다."""
+        kind, _, arg = action.partition(":")
+        if kind == "opt":
+            fn = self._OPTION_INPUTS.get(arg)
+            if fn:
+                getattr(self, fn)()
+        elif kind == "req":
+            self._show_req_rows([int(x) for x in arg.split(",") if x.strip().isdigit()])
+        elif kind == "pump":
+            self.ed_filter.setFocus(); self.ed_filter.selectAll()
+            self._log("PUMP 없음: 품목 목록에서 PUMP 를 찾아 담거나, "
+                      "견적 품목 표의 구분 칸을 더블클릭해 PUMP 로 바꾸세요")
+        elif kind == "step5":
+            last = max((r for r in range(self.step5_table.rowCount()) if self._is_item(r)), default=-1)
+            if last >= 0:
+                self.step5_table.selectRow(last)
+                self.step5_table.scrollToItem(self.step5_table.item(last, 2) or self.step5_table.item(last, 1))
+            self.step5_table.setFocus()
+
+    def _show_req_rows(self, rows: List[int]) -> None:
+        """의뢰 목록에서 그 행들을 선택해 보여준다. 현재 행은 바꾸지 않는다(점검 기준이 바뀌지 않게)."""
+        sel = self.req_table.selectionModel()
+        sel.clearSelection()
+        first = None
+        for idx in rows:
+            trow = self._table_row_of(idx)
+            if trow < 0:
+                continue
+            sel.select(self.req_table.model().index(trow, 1),
+                       QItemSelectionModel.Select | QItemSelectionModel.Rows)
+            if first is None:
+                first = trow
+        if first is not None:
+            self.req_table.scrollTo(self.req_table.model().index(first, 1))
+            self.req_table.setFocus()
 
     def _add_suggested(self, spec: str, qty: float) -> None:
         """코드매핑이 제안했지만 담기지 않은 품목을 담는다."""
@@ -1807,16 +1888,116 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self._log(f"의뢰파일 LOAD 완료: {os.path.basename(path)}  ({len(rows)}건, 시트={sheet_name})")
         QMessageBox.information(self, "완료", "의뢰파일 LOAD 완료")
 
+    # ── 묶음: Q-Code·세부공정·5D·Maker·설비가 모두 같은 의뢰행 ──
+    @classmethod
+    def _req_group_key(cls, rd: Dict[str, Any]) -> Optional[tuple]:
+        """묶음 기준값. 앞뒤 공백·대소문자는 무시하고, 하나라도 비어 있으면 묶지 않는다(None)."""
+        vals = tuple(s(rd.get(col)).strip().casefold() for col, _name in cls._GROUP_FIELDS)
+        return vals if all(vals) else None
+
+    @staticmethod
+    def _group_label(n: int) -> str:
+        """0 → A, 25 → Z, 26 → AA …"""
+        label, n = "", n + 1
+        while n:
+            n, r = divmod(n - 1, 26)
+            label = chr(65 + r) + label
+        return label
+
+    def _compute_req_groups(self) -> None:
+        members: Dict[tuple, List[int]] = {}
+        for i, rd in enumerate(self._req_rows):
+            key = self._req_group_key(rd)
+            if key:
+                members.setdefault(key, []).append(i)
+        self._req_groups = [idxs for idxs in members.values() if len(idxs) >= 2]   # 처음 나온 순서
+        self._req_group_of = {i: g for g, idxs in enumerate(self._req_groups) for i in idxs}
+
+    def _req_display_order(self) -> List[int]:
+        """표에 보일 의뢰행 순서. 묶음 탭이면 묶음을 그 첫 행 자리에 모으고, 나머지는 제자리."""
+        n = len(self._req_rows)
+        if not self._req_grouped_view:
+            return list(range(n))
+        out: List[int] = []
+        seen: set = set()
+        for i in range(n):
+            if i in seen:
+                continue
+            g = self._req_group_of.get(i)
+            idxs = self._req_groups[g] if g is not None else [i]
+            out += idxs
+            seen.update(idxs)
+        return out
+
+    def _rd_of_table_row(self, row: int) -> int:
+        return self._req_order[row] if 0 <= row < len(self._req_order) else -1
+
+    def _table_row_of(self, idx: int) -> int:
+        return self._req_row_of.get(idx, -1)
+
+    def _group_tooltip(self, g: int) -> str:
+        idxs = self._req_groups[g]
+        rd = self._req_rows[idxs[0]]
+        names = ", ".join(self._req_row_name(i) for i in idxs)
+        lines = [f"묶음 {self._group_label(g)} · {len(idxs)}건: {names}"]
+        lines += [f"{name}: {s(rd.get(col))}" for col, name in self._GROUP_FIELDS]
+        qty = {i: to_float(self._req_rows[i].get("H")) for i in idxs}
+        if len(set(qty.values())) > 1:
+            lines.append("⚠ 수량이 다른 행: " + ", ".join(
+                f"{self._req_row_name(i)}({fmt_qty(q)}CH)" for i, q in qty.items()))
+        lines.append("누르면 묶음 전체를 체크하거나 풉니다")
+        return "\n".join(lines)
+
+    def _req_row_name(self, idx: int) -> str:
+        rd = self._req_rows[idx] if 0 <= idx < len(self._req_rows) else {}
+        return s(rd.get("Z")) or f"{idx + 1}번째 행"
+
+    def _on_req_tab_changed(self, tab: int) -> None:
+        self._req_grouped_view = tab == 1
+        self._render_req_rows(keep=True)
+
+    def _on_req_cell_clicked(self, row: int, col: int) -> None:
+        """묶음 칸을 누르면 그 묶음을 한 번에 체크(모두 체크돼 있으면 해제)."""
+        if col != self._REQ_COL_GROUP:
+            return
+        g = self._req_group_of.get(self._rd_of_table_row(row))
+        if g is None:
+            return
+        idxs = self._req_groups[g]
+        on = not all(self._is_req_checked(i) for i in idxs)
+        for i in idxs:
+            self._set_req_checked(i, on)
+
     def _fill_req_table(self, rows: List[Dict[str, Any]]) -> None:
         self._done_req_indices = set()   # 새 의뢰파일 로드 시 완료 이력 초기화
         self._req_of_path = {}
         self._items_from_row = None
+        self._req_rows = list(rows)
+        self._compute_req_groups()
+        n_groups = len(self._req_groups)
+        self.req_tabs.setTabText(1, f"묶음 ({n_groups})")
+        self.req_tabs.setTabEnabled(1, n_groups > 0)
+        if not n_groups and self.req_tabs.currentIndex() == 1:
+            self.req_tabs.setCurrentIndex(0)            # → _render_req_rows 가 한 번 돈다
+        self._render_req_rows(keep=False)
+
+    def _render_req_rows(self, keep: bool) -> None:
+        """표를 지금 탭의 순서로 다시 그린다. keep=True 면 체크·고른 행을 그대로 옮긴다."""
+        checked = set(self._checked_req_rows()) if keep else set()
+        cur = self._rd_of_table_row(self.req_table.currentRow()) if keep else -1
+        self._req_order = self._req_display_order()
+        self._req_row_of = {idx: r for r, idx in enumerate(self._req_order)}
         self.req_table.setRowCount(0)
         self.chk_req_all.blockSignals(True); self.chk_req_all.setCheckState(Qt.Unchecked); self.chk_req_all.blockSignals(False)
-        for i, rd in enumerate(rows):
+        prev_group: Optional[int] = None
+        for i, idx in enumerate(self._req_order):
+            rd = self._req_rows[idx]
             self.req_table.insertRow(i)
-            host = centered_checkbox(lambda _s, _r=i: self._on_req_check())
+            host = centered_checkbox(lambda _s: self._on_req_check())
             self.req_table.setCellWidget(i, 0, host)
+            if idx in checked:
+                cb = get_checkbox_from_cell(host)
+                cb.blockSignals(True); cb.setChecked(True); cb.blockSignals(False)
             invest_info = parse_invest_info(rd.get("G"))
             h_val = rd.get("H")
             qty_str = fmt_qty(to_float(h_val)) if h_val is not None else ""
@@ -1824,9 +2005,11 @@ class QuoteBuilderPage(Step5Manager, QWidget):
             tooltip = "\n".join(f"{name}: {val or '-'}" for name, val in [
                 ("설비호기", s(rd.get("Z"))), ("투자정보", invest_info), ("수량", qty_str),
                 ("Rack", s(rd.get("R"))), ("Maker", s(rd.get("X"))), ("설비", s(rd.get("Y"))),
-                ("5D", s(rd.get("V"))), ("PR", s(rd.get("D"))), ("항번", s(rd.get("E"))),
+                ("5D", s(rd.get("V"))), ("Q-Code", s(rd.get("F"))), ("세부공정", s(rd.get("N"))),
+                ("PR", s(rd.get("D"))), ("항번", s(rd.get("E"))),
                 ("라인", s(rd.get("K"))), ("의뢰자", s(rd.get("J"))),
             ])
+            g = self._req_group_of.get(idx)
             for col, val in [
                 (1, s(rd.get("Z"))),
                 (2, invest_info),
@@ -1840,17 +2023,40 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                 it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 it.setToolTip(tooltip)
                 self.req_table.setItem(i, col, it)
+            gi = QTableWidgetItem(self._group_label(g) if g is not None else "")
+            gi.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            gi.setTextAlignment(Qt.AlignCenter)
+            if g is not None:
+                gi.setData(_ReqRowDelegate.GROUP_COLOR_ROLE, self._GROUP_COLORS[g % len(self._GROUP_COLORS)])
+                gi.setToolTip(self._group_tooltip(g))
+                f = gi.font(); f.setBold(True); gi.setFont(f)
+            else:
+                gi.setToolTip(tooltip)
+            self.req_table.setItem(i, self._REQ_COL_GROUP, gi)
+            # 묶음 탭: 묶음이 시작·끝나는 곳에 구분선
+            if self._req_grouped_view and i > 0 and (g is not None or prev_group is not None) and g != prev_group:
+                for col in range(1, self.req_table.columnCount()):
+                    cell = self.req_table.item(i, col)
+                    if cell:
+                        cell.setData(_ReqRowDelegate.GROUP_START_ROLE, True)
+            prev_group = g
+            if idx in self._done_req_indices:
+                self._mark_req_done(idx)
         self.req_table.setColumnWidth(0, 36)
         self.req_table.setColumnWidth(3, 48)
-        self._style_req_table(); self._update_quote_info()
-        self._schedule_review()
+        if cur >= 0 and cur in self._req_row_of:
+            self.req_table.setCurrentCell(self._req_row_of[cur], 1)
+        self._style_req_table()
+        self._on_req_check()                 # 전체선택 표시·요약·점검을 새 표에 맞춘다
 
-    def _is_req_checked(self, row: int) -> bool:
-        cb = get_checkbox_from_cell(self.req_table.cellWidget(row, 0))
+    def _is_req_checked(self, idx: int) -> bool:
+        """의뢰행 idx 가 체크돼 있는가 (표의 줄 번호가 아니라 의뢰행 번호)."""
+        cb = get_checkbox_from_cell(self.req_table.cellWidget(self._table_row_of(idx), 0))
         return bool(cb and cb.isChecked())
 
     def _checked_req_rows(self) -> List[int]:
-        return [r for r in range(self.req_table.rowCount()) if self._is_req_checked(r)]
+        """체크한 의뢰행 번호들 — 의뢰파일 순서. 묶음 탭에서 줄 순서가 바뀌어도 같다."""
+        return [i for i in range(len(self._req_order)) if self._is_req_checked(i)]
 
     def _on_req_check(self) -> None:
         n = sum(1 for r in range(self.req_table.rowCount()) if self._is_req_checked(r))
@@ -1862,8 +2068,8 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.chk_req_all.blockSignals(False); self._update_quote_info()
         self._schedule_review()             # 일괄 생성 Q-Code·수량 점검
 
-    def _set_req_checked(self, row: int, on: bool) -> None:
-        cb = get_checkbox_from_cell(self.req_table.cellWidget(row, 0))
+    def _set_req_checked(self, idx: int, on: bool) -> None:
+        cb = get_checkbox_from_cell(self.req_table.cellWidget(self._table_row_of(idx), 0))
         if cb and cb.isChecked() != on:
             cb.setChecked(on)
 
@@ -1886,8 +2092,11 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         self.lbl_investor.setText(f"투자자: {s(first.get('J')) or '-'}")
         self.lbl_more.setText(f"외 {len(checked)-1}건" if len(checked) > 1 else "")
 
-    def _on_req_double_click(self, row: int, _col: int) -> None:
-        if row >= len(self.state.request_rows): return
+    def _on_req_double_click(self, table_row: int, col: int) -> None:
+        if col == self._REQ_COL_GROUP:
+            return                      # 묶음 칸은 누르면 체크 — 두 번 눌러도 품목을 불러오지 않는다
+        row = self._rd_of_table_row(table_row)
+        if not (0 <= row < len(self.state.request_rows)): return
         rd = self.state.request_rows[row]
         self._items_from_row = row
 
@@ -1936,6 +2145,25 @@ class QuoteBuilderPage(Step5Manager, QWidget):
                 self._log(f"PUMP 자동 건너뜀: 분류={f_class}, 이미 담긴 품목 {skipped}개 "
                            f"— 같은 항목을 두 번 담지 않도록 수량 누적을 막았습니다")
         self._log(f"더블클릭 → 공정={self.cb_process.currentText()} / 설비사={self.cb_vendor.currentText()} / 5D={self.ed_code.text()}")
+        self._offer_group_check(row)
+
+    def _offer_group_check(self, idx: int) -> None:
+        """품목을 불러온 행이 묶음에 속하면, 같은 묶음도 체크할지 묻는다(일괄 생성 준비)."""
+        g = self._req_group_of.get(idx)
+        if g is None:
+            return
+        idxs = self._req_groups[g]
+        if all(self._is_req_checked(i) for i in idxs):
+            return
+        others = [i for i in idxs if i != idx]
+        names = ", ".join(self._req_row_name(i) for i in others)
+        if QMessageBox.question(
+                self, "같은 묶음",
+                f"{self._req_row_name(idx)}와(과) 같은 묶음 {self._group_label(g)}의 {len(others)}건"
+                f"({names})도 체크할까요?\n체크하면 담은 품목으로 한 번에 만들 수 있습니다."
+        ) == QMessageBox.Yes:
+            for i in idxs:
+                self._set_req_checked(i, True)
 
     # ══════════════════════════════════════════
     # STEP3
@@ -2709,7 +2937,7 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         checked = [i for i in self._checked_req_rows() if i < n]
         if checked:
             return checked
-        cur = self.req_table.currentRow()
+        cur = self._rd_of_table_row(self.req_table.currentRow())
         if 0 <= cur < n:
             return [cur]
         return [0] if n else []
@@ -2761,8 +2989,9 @@ class QuoteBuilderPage(Step5Manager, QWidget):
         """견적 완료된 의뢰행을 연두색으로 하이라이트. 선택해도 이 색이 유지된다
         (_ReqRowDelegate 가 완료 표시를 보고 그린다)."""
         color = QBrush(_ReqRowDelegate.DONE_COLOR)
-        for col in range(1, self.req_table.columnCount()):
-            it = self.req_table.item(row, col)
+        trow = self._table_row_of(row)
+        for col in range(1, self._REQ_COL_GROUP):          # 묶음 칸은 묶음 색 그대로
+            it = self.req_table.item(trow, col)
             if it:
                 it.setBackground(color)
                 it.setData(_ReqRowDelegate.DONE_ROLE, True)
@@ -2770,8 +2999,9 @@ class QuoteBuilderPage(Step5Manager, QWidget):
     def _unmark_req_done(self, row: int) -> None:
         """완료 표시를 지운다 — 그 의뢰의 견적서를 지웠을 때."""
         self._done_req_indices.discard(row)
-        for col in range(1, self.req_table.columnCount()):
-            it = self.req_table.item(row, col)
+        trow = self._table_row_of(row)
+        for col in range(1, self._REQ_COL_GROUP):
+            it = self.req_table.item(trow, col)
             if it:
                 it.setBackground(QBrush())
                 it.setData(_ReqRowDelegate.DONE_ROLE, False)

@@ -427,6 +427,22 @@ class _CheckItemDelegate(QStyledItemDelegate):
 class CheckPanel(QFrame):
     pickSpec = Signal(str)
     addSuggest = Signal(str, float)
+    runAction = Signal(str)                                 # Check.action (옵션 입력창 열기 등)
+
+    @staticmethod
+    def hint(c: rv.Check) -> str:
+        """누르면 무엇을 하는지 항목 끝에 붙이는 안내. 누를 수 없는 항목은 빈 문자열."""
+        if c.suggest:
+            return "[눌러서 담기]"
+        if c.action.startswith("opt:"):
+            return "[눌러서 입력]"
+        if c.action.startswith("req:"):
+            return "[의뢰 목록에서 보기]"
+        if c.action == "pump":
+            return "[품목 목록에서 찾기]"
+        if c.action or c.spec:
+            return "[품목 보기]"
+        return ""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -449,7 +465,7 @@ class CheckPanel(QFrame):
         self.list.setItemDelegate(_CheckItemDelegate(self.list))
         self.list.itemClicked.connect(self._on_click)
         v.addWidget(self.list, 1)
-        tip = QLabel("항목을 누르면 해당 품목으로 이동하거나 담습니다")
+        tip = QLabel("[ ] 안내가 붙은 항목을 누르면 해당 품목·입력창으로 이동합니다")
         tip.setStyleSheet("color: #5C6475; font-size: 11px;")
         v.addWidget(tip)
         self.show_review(None)
@@ -466,9 +482,12 @@ class CheckPanel(QFrame):
             return
         for c in checks:
             tone, bg, fg = _CHECK_TONE[c.level]
-            it = QListWidgetItem(f"{tone} · {c.text}" + ("  [눌러서 담기]" if c.suggest else ""))
+            hint = self.hint(c)
+            it = QListWidgetItem(f"{tone} · {c.text}" + (f"  {hint}" if hint else ""))
             it.setBackground(QBrush(QColor(bg))); it.setForeground(QBrush(QColor(fg)))
             it.setData(Qt.UserRole, c)
+            if not hint:                                    # 누를 곳이 없는 항목은 마우스 표시도 하지 않는다
+                it.setFlags(it.flags() & ~Qt.ItemIsEnabled)
             self.list.addItem(it)
 
     def _on_click(self, item: QListWidgetItem) -> None:
@@ -477,5 +496,7 @@ class CheckPanel(QFrame):
             return
         if c.suggest:
             self.addSuggest.emit(c.suggest[0], float(c.suggest[1]))
+        elif c.action:
+            self.runAction.emit(c.action)
         elif c.spec:
             self.pickSpec.emit(c.spec)

@@ -38,6 +38,7 @@ class Check:
     text: str
     spec: str = ""                                          # 눌렀을 때 선택할 품목
     suggest: Optional[Tuple[str, float]] = None             # 눌러서 담을 품목
+    action: str = ""                                        # 눌렀을 때 할 일 (화면이 해석: "pump", "step5" 등)
 
 
 @dataclass
@@ -179,10 +180,10 @@ def analyze(items: List[Dict[str, Any]],
     if not real:
         return rv                                   # 아직 아무것도 담지 않았다 — 지적할 것이 없다
     if not pumps:
-        add(Check(RED, "PUMP 가 담기지 않았습니다"))
+        add(Check(RED, "PUMP 가 담기지 않았습니다", action="pump"))
     for what, used, cap in over:
         if used > cap:
-            add(Check(RED, f"{what} 칸 {cap}행 초과 ({used}행) — 이대로는 생성되지 않습니다"))
+            add(Check(RED, f"{what} 칸 {cap}행 초과 ({used}행) — 이대로는 생성되지 않습니다", action="step5"))
     for r in real:
         if not r["price"]:
             why = " — 품목 시트에 없는 이름" if known_specs is not None and r["spec"] not in known_specs else ""
@@ -230,10 +231,12 @@ def _check_counts(rv: Review, pumps: List[Dict[str, Any]], racks: List[Dict[str,
                        f"(Rack System 등 이름의 숫자 × 수량)", spec=next(iter(by_n.values()))[0]))
     concept = review_rules.ch_from_concept(rack_concept)
     if counted and concept is not None and rack_ch != concept:
-        add(Check(YELLOW, f"Rack 합계 {_fmt_qty(rack_ch)}CH ≠ 의뢰의 Rack Concept {concept}CH"))
+        add(Check(YELLOW, f"Rack 합계 {_fmt_qty(rack_ch)}CH ≠ 의뢰의 Rack Concept {concept}CH",
+                  spec=next(iter(by_n.values()))[0]))
     d5_ch = review_rules.ch_from_5d(d5)
     if counted and d5_ch and rack_ch % d5_ch != 0:
-        add(Check(YELLOW, f"Rack 합계 {_fmt_qty(rack_ch)}CH 가 5D 의 {d5_ch}CH 의 배수가 아닙니다"))
+        add(Check(YELLOW, f"Rack 합계 {_fmt_qty(rack_ch)}CH 가 5D 의 {d5_ch}CH 의 배수가 아닙니다",
+                  spec=next(iter(by_n.values()))[0]))
 
     # 같은 CH 수의 Rack 이 이름만 다르게 둘 (예: Rack System-3 과 Rack System-3 (전기공통 사양))
     for n, specs in by_n.items():
